@@ -1,0 +1,1401 @@
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::mpsc::{self, SyncSender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use glam::{Mat4, Quat, Vec3};
+use glow::HasContext;
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+                Element, Kind,
+            },
+            gles::GlesTexture,
+            glow::GlowRenderer,
+            utils::draw_render_elements,
+            Bind, Color32F, Frame, Offscreen, Renderer,
+        },
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Size, Transform},
+};
+
+use crate::scene::{
+    compute_popup_model, Layer3D, Popup3D, Window3D, QUAD_HALF_H, QUAD_HALF_W,
+};
+
+const HUD_W: i32 = 416;
+const HUD_H: i32 = 72;
+
+pub(crate) struct ScreenRecorder {
+    tx: Option<SyncSender<Vec<u8>>>,
+    worker: Option<JoinHandle<()>>,
+    pub width: i32,
+    pub height: i32,
+    pub filename: String,
+    pub paused: bool,
+    recorded_duration: Duration,
+    last_tick: Instant,
+    pub last_frame_time: Instant,
+}
+
+impl ScreenRecorder {
+    pub fn start(w: i32, h: i32) -> Result<Self, String> {
+        let even_w = w & !1;
+        let even_h = h & !1;
+        if even_w <= 0 || even_h <= 0 {
+            return Err("invalid output resolution".into());
+        }
+
+        let vid_dir = std::env::var("HOME")
+            .map(|home| PathBuf::from(home).join("Videos"))
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let _ = fs::create_dir_all(&vid_dir);
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let filename = format!("dimwm_{ts}.mp4");
+        let path = vid_dir.join(&filename);
+
+        let stderr_cfg = fs::File::create("/tmp/dimwm_ffmpeg.log")
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s:v",
+                &format!("{even_w}x{even_h}"),
+                "-r",
+                "60",
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(stderr_cfg)
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
+
+        thread::sleep(Duration::from_millis(40));
+        if let Ok(Some(status)) = child.try_wait() {
+            let err_log = fs::read_to_string("/tmp/dimwm_ffmpeg.log").unwrap_or_default();
+            return Err(format!("ffmpeg exited on startup ({status}):\n{err_log}"));
+        }
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open ffmpeg stdin".to_string())?;
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let saved_path = path.clone();
+
+        let worker = thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+            match child.wait() {
+                Ok(st) if st.success() => {
+                    println!("[dimwm] recording saved: {}", saved_path.display());
+                }
+                Ok(st) => {
+                    eprintln!(
+                        "[dimwm] ffmpeg exited with error ({st}), see /tmp/dimwm_ffmpeg.log"
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[dimwm] failed waiting for ffmpeg: {e}");
+                }
+            }
+        });
+
+        println!("[dimwm] screen recording started -> {}", path.display());
+        let now = Instant::now();
+
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+            width: even_w,
+            height: even_h,
+            filename,
+            paused: false,
+            recorded_duration: Duration::ZERO,
+            last_tick: now,
+            last_frame_time: now - Duration::from_millis(20),
+        })
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        if self.paused {
+            self.recorded_duration
+        } else {
+            self.recorded_duration + self.last_tick.elapsed()
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if self.paused {
+            self.last_tick = Instant::now();
+            self.paused = false;
+            println!("[dimwm] recording resumed");
+        } else {
+            self.recorded_duration += self.last_tick.elapsed();
+            self.paused = true;
+            println!("[dimwm] recording paused");
+        }
+    }
+
+    pub fn push_frame(&mut self, rgba: Vec<u8>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(rgba);
+        }
+    }
+
+    pub fn stop(&mut self) -> String {
+        if !self.paused {
+            self.recorded_duration += self.last_tick.elapsed();
+            self.paused = true;
+        }
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            thread::spawn(move || {
+                let _ = handle.join();
+            });
+        }
+        self.filename.clone()
+    }
+}
+
+impl Drop for ScreenRecorder {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn glyph_8x8(ch: char) -> [u8; 8] {
+    match ch {
+        '0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
+        '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
+        '2' => [0x3C, 0x66, 0x06, 0x0C, 0x30, 0x60, 0x7E, 0x00],
+        '3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
+        '4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
+        '5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
+        '6' => [0x1C, 0x30, 0x60, 0x7C, 0x66, 0x66, 0x3C, 0x00],
+        '7' => [0x7E, 0x66, 0x0C, 0x18, 0x18, 0x18, 0x18, 0x00],
+        '8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
+        '9' => [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
+
+        'A' | 'А' => [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
+        'B' | 'В' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
+        'C' | 'С' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
+        'D' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
+        'E' | 'Е' | 'Ё' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x7E, 0x00],
+        'F' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x60, 0x00],
+        'G' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00],
+        'H' | 'Н' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
+        'I' => [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        'J' => [0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, 0x00],
+        'K' | 'К' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
+        'L' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
+        'M' | 'М' => [0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00],
+        'N' => [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00],
+        'O' | 'О' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'P' | 'Р' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
+        'Q' => [0x3C, 0x66, 0x66, 0x66, 0x6E, 0x3C, 0x0E, 0x00],
+        'R' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
+        'S' => [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00],
+        'T' | 'Т' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+        'U' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'V' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
+        'W' => [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00],
+        'X' | 'Х' => [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00],
+        'Y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00],
+        'Z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
+
+        'Б' => [0x7E, 0x60, 0x60, 0x7C, 0x66, 0x66, 0x7C, 0x00],
+        'Г' => [0x7E, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x00],
+        'Д' => [0x1E, 0x36, 0x36, 0x36, 0x36, 0x7F, 0x63, 0x00],
+        'Ж' => [0x6B, 0x6B, 0x3E, 0x1C, 0x3E, 0x6B, 0x6B, 0x00],
+        'З' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
+        'И' | 'Й' => [0x66, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x66, 0x00],
+        'Л' => [0x1E, 0x36, 0x36, 0x36, 0x36, 0x36, 0x66, 0x00],
+        'П' => [0x7E, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x00],
+        'У' => [0x66, 0x66, 0x66, 0x3E, 0x06, 0x66, 0x3C, 0x00],
+        'Ф' => [0x18, 0x7E, 0xDB, 0xDB, 0x7E, 0x18, 0x18, 0x00],
+        'Ц' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x7F, 0x03, 0x00],
+        'Ч' => [0x66, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x06, 0x00],
+        'Ш' => [0x6B, 0x6B, 0x6B, 0x6B, 0x6B, 0x6B, 0x7F, 0x00],
+        'Щ' => [0x6B, 0x6B, 0x6B, 0x6B, 0x6B, 0x7F, 0x03, 0x00],
+        'Ъ' => [0x70, 0x30, 0x30, 0x3C, 0x36, 0x36, 0x3C, 0x00],
+        'Ы' => [0x63, 0x63, 0x63, 0x7B, 0x6F, 0x6F, 0x7B, 0x00],
+        'Ь' => [0x60, 0x60, 0x60, 0x7C, 0x66, 0x66, 0x7C, 0x00],
+        'Э' => [0x3C, 0x66, 0x06, 0x1E, 0x06, 0x66, 0x3C, 0x00],
+        'Ю' => [0x6E, 0x7B, 0x7B, 0x7B, 0x7B, 0x7B, 0x6E, 0x00],
+        'Я' => [0x3E, 0x66, 0x66, 0x3E, 0x1E, 0x36, 0x66, 0x00],
+
+        'a' | 'а' => [0x00, 0x00, 0x3C, 0x06, 0x3E, 0x66, 0x3E, 0x00],
+        'b' => [0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x7C, 0x00],
+        'c' | 'с' => [0x00, 0x00, 0x3C, 0x66, 0x60, 0x66, 0x3C, 0x00],
+        'd' => [0x06, 0x06, 0x3E, 0x66, 0x66, 0x66, 0x3E, 0x00],
+        'e' | 'е' | 'ё' => [0x00, 0x00, 0x3C, 0x66, 0x7E, 0x60, 0x3C, 0x00],
+        'f' => [0x1C, 0x30, 0x7C, 0x30, 0x30, 0x30, 0x30, 0x00],
+        'g' => [0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06, 0x3C],
+        'h' => [0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x66, 0x00],
+        'i' => [0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        'j' => [0x0C, 0x00, 0x1C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38],
+        'k' | 'к' => [0x60, 0x60, 0x66, 0x6C, 0x78, 0x6C, 0x66, 0x00],
+        'l' => [0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        'm' => [0x00, 0x00, 0x76, 0x7F, 0x6B, 0x6B, 0x63, 0x00],
+        'n' => [0x00, 0x00, 0x7C, 0x66, 0x66, 0x66, 0x66, 0x00],
+        'o' | 'о' => [0x00, 0x00, 0x3C, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'p' | 'р' => [0x00, 0x00, 0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60],
+        'q' => [0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06, 0x06],
+        'r' => [0x00, 0x00, 0x6E, 0x70, 0x60, 0x60, 0x60, 0x00],
+        's' => [0x00, 0x00, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x00],
+        't' => [0x30, 0x30, 0x7C, 0x30, 0x30, 0x34, 0x18, 0x00],
+        'u' => [0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3E, 0x00],
+        'v' => [0x00, 0x00, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
+        'w' => [0x00, 0x00, 0x63, 0x6B, 0x6B, 0x7F, 0x36, 0x00],
+        'x' | 'х' => [0x00, 0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x00],
+        'y' | 'у' => [0x00, 0x00, 0x66, 0x66, 0x66, 0x3E, 0x06, 0x3C],
+        'z' => [0x00, 0x00, 0x7E, 0x0C, 0x18, 0x30, 0x7E, 0x00],
+
+        'б' => [0x0E, 0x30, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'в' => [0x00, 0x00, 0x7C, 0x66, 0x7C, 0x66, 0x7C, 0x00],
+        'г' => [0x00, 0x00, 0x7E, 0x60, 0x60, 0x60, 0x60, 0x00],
+        'д' => [0x00, 0x00, 0x1E, 0x36, 0x36, 0x7F, 0x63, 0x00],
+        'ж' => [0x00, 0x00, 0x6B, 0x3E, 0x1C, 0x3E, 0x6B, 0x00],
+        'з' => [0x00, 0x00, 0x3C, 0x06, 0x1C, 0x06, 0x3C, 0x00],
+        'и' | 'й' => [0x00, 0x00, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x00],
+        'л' => [0x00, 0x00, 0x1E, 0x36, 0x36, 0x36, 0x66, 0x00],
+        'м' => [0x00, 0x00, 0x63, 0x77, 0x6B, 0x63, 0x63, 0x00],
+        'н' => [0x00, 0x00, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
+        'п' => [0x00, 0x00, 0x7E, 0x66, 0x66, 0x66, 0x66, 0x00],
+        'т' => [0x00, 0x00, 0x7E, 0x18, 0x18, 0x18, 0x18, 0x00],
+        'ф' => [0x18, 0x18, 0x7E, 0xDB, 0x7E, 0x18, 0x18, 0x00],
+        'ц' => [0x00, 0x00, 0x66, 0x66, 0x66, 0x7F, 0x03, 0x00],
+        'ч' => [0x00, 0x00, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x00],
+        'ш' => [0x00, 0x00, 0x6B, 0x6B, 0x6B, 0x6B, 0x7F, 0x00],
+        'щ' => [0x00, 0x00, 0x6B, 0x6B, 0x6B, 0x7F, 0x03, 0x00],
+        'ъ' => [0x00, 0x00, 0x70, 0x30, 0x3C, 0x36, 0x3C, 0x00],
+        'ы' => [0x00, 0x00, 0x63, 0x63, 0x7B, 0x6F, 0x7B, 0x00],
+        'ь' => [0x00, 0x00, 0x60, 0x60, 0x7C, 0x66, 0x7C, 0x00],
+        'э' => [0x00, 0x00, 0x3C, 0x06, 0x1E, 0x06, 0x3C, 0x00],
+        'ю' => [0x00, 0x00, 0x6E, 0x7B, 0x7B, 0x7B, 0x6E, 0x00],
+        'я' => [0x00, 0x00, 0x3E, 0x66, 0x3E, 0x1E, 0x66, 0x00],
+
+        ':' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30],
+        '-' => [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
+        '/' => [0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00],
+        '[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
+        ']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
+        '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+        '~' => [0x00, 0x32, 0x4C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x00; 8],
+    }
+}
+
+fn draw_text_rgba(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    mut x: i32,
+    y: i32,
+    scale: i32,
+    text: &str,
+    color: [u8; 4],
+) {
+    let step = 8 * scale;
+    for ch in text.chars() {
+        if x + step > w - 10 {
+            break;
+        }
+        let rows = glyph_8x8(ch);
+        for (ry, row_bits) in rows.iter().enumerate() {
+            for rx in 0..8 {
+                if (row_bits & (1 << (7 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = x + rx * scale + sx;
+                            let py = y + (ry as i32) * scale + sy;
+                            if px >= 0 && px < w && py >= 0 && py < h {
+                                let idx = ((py * w + px) * 4) as usize;
+                                buf[idx..idx + 4].copy_from_slice(&color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        x += step;
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum HudState {
+    Recording {
+        paused: bool,
+        secs: u64,
+        pause_key: String,
+        stop_key: String,
+    },
+    Saved {
+        filename: String,
+    },
+}
+
+fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
+    let w = HUD_W;
+    let h = HUD_H;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+
+    let border_col: [u8; 3] = match state {
+        HudState::Recording { paused: false, .. } => [245, 169, 184],
+        HudState::Recording { paused: true, .. } => [91, 206, 250],
+        HudState::Saved { .. } => [158, 230, 250],
+    };
+
+    let half_w = w as f32 * 0.5;
+    let half_h = h as f32 * 0.5;
+    let r = 14.0_f32;
+    let bx = half_w - r - 1.0;
+    let by = half_h - r - 1.0;
+
+    for py in 0..h {
+        for px in 0..w {
+            let x = px as f32 + 0.5 - half_w;
+            let y = py as f32 + 0.5 - half_h;
+            let qx = x.abs() - bx;
+            let qy = y.abs() - by;
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+
+            let mask = (0.5 - dist).clamp(0.0, 1.0);
+            if mask <= 0.0 {
+                continue;
+            }
+
+            let is_border = dist > -2.0;
+            let (rgb, base_a) = if is_border {
+                (border_col, 0.92)
+            } else {
+                ([23, 25, 35], 0.86)
+            };
+
+            let idx = ((py * w + px) * 4) as usize;
+            buf[idx] = rgb[0];
+            buf[idx + 1] = rgb[1];
+            buf[idx + 2] = rgb[2];
+            buf[idx + 3] = (mask * base_a * 255.0) as u8;
+        }
+    }
+
+    match state {
+        HudState::Recording {
+            paused,
+            secs,
+            pause_key,
+            stop_key,
+        } => {
+            let mins = secs / 60;
+            let rem_secs = secs % 60;
+
+            if *paused {
+                for py in 16..32 {
+                    for px in 18..22 {
+                        let idx = ((py * w + px) * 4) as usize;
+                        buf[idx..idx + 4].copy_from_slice(&[91, 206, 250, 255]);
+                    }
+                    for px in 26..30 {
+                        let idx = ((py * w + px) * 4) as usize;
+                        buf[idx..idx + 4].copy_from_slice(&[91, 206, 250, 255]);
+                    }
+                }
+                let title = format!("PAUSED {mins:02}:{rem_secs:02}");
+                draw_text_rgba(&mut buf, w, h, 40, 16, 2, &title, [158, 230, 250, 255]);
+                let hint = format!("[{pause_key}] resume  [{stop_key}] stop");
+                draw_text_rgba(&mut buf, w, h, 16, 46, 1, &hint, [215, 222, 240, 240]);
+            } else {
+                let pulse = if secs % 2 == 0 { 255 } else { 150 };
+                let cx = 24.0_f32;
+                let cy = 24.0_f32;
+                for py in 14..34 {
+                    for px in 14..34 {
+                        let d = (px as f32 + 0.5 - cx).hypot(py as f32 + 0.5 - cy);
+                        let a = (7.5 - d).clamp(0.0, 1.0);
+                        if a > 0.0 {
+                            let idx = ((py * w + px) * 4) as usize;
+                            buf[idx] = 255;
+                            buf[idx + 1] = 92;
+                            buf[idx + 2] = 124;
+                            buf[idx + 3] = (a * pulse as f32) as u8;
+                        }
+                    }
+                }
+                let title = format!("REC    {mins:02}:{rem_secs:02}");
+                draw_text_rgba(&mut buf, w, h, 40, 16, 2, &title, [255, 245, 250, 255]);
+                let hint = format!("[{pause_key}] pause   [{stop_key}] stop");
+                draw_text_rgba(&mut buf, w, h, 16, 46, 1, &hint, [225, 215, 230, 240]);
+            }
+        }
+        HudState::Saved { filename } => {
+            draw_text_rgba(&mut buf, w, h, 18, 15, 2, "SAVED", [158, 230, 250, 255]);
+            let path_line = format!("~/Videos/{filename}");
+            draw_text_rgba(&mut buf, w, h, 18, 46, 1, &path_line, [245, 245, 255, 240]);
+        }
+    }
+
+    buf
+}
+
+struct BgShaderProgram {
+    program: glow::Program,
+    u_time: Option<glow::UniformLocation>,
+    u_resolution: Option<glow::UniformLocation>,
+    u_cam_yaw: Option<glow::UniformLocation>,
+    u_cam_pitch: Option<glow::UniformLocation>,
+    u_cam_dist: Option<glow::UniformLocation>,
+    u_cam_pos: Option<glow::UniformLocation>,
+    u_y_sign: Option<glow::UniformLocation>,
+}
+
+pub(crate) struct Gl3dPipeline {
+    program: glow::Program,
+    bg_shader: Option<BgShaderProgram>,
+    vao: glow::VertexArray,
+    bg_vao: glow::VertexArray,
+    fbo: glow::Framebuffer,
+    bg_fbo: glow::Framebuffer,
+    bg_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    hud_tex: glow::Texture,
+    hud_cached: Option<HudState>,
+    u_mvp: Option<glow::UniformLocation>,
+    u_flip_v: Option<glow::UniformLocation>,
+    u_tex: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    u_focus: Option<glow::UniformLocation>,
+    u_hover: Option<glow::UniformLocation>,
+    u_time: Option<glow::UniformLocation>,
+    u_aspect: Option<glow::UniformLocation>,
+}
+
+impl Gl3dPipeline {
+    unsafe fn compile_bg_shader(gl: &glow::Context, fs_src: &str) -> Option<BgShaderProgram> {
+        let vs_src = r#"#version 300 es
+        layout(location = 0) in vec2 a_pos;
+        uniform float u_cam_yaw;
+        uniform float u_cam_pitch;
+        uniform vec2 u_resolution;
+        uniform float u_y_sign;
+        out vec2 v_uv;
+        out vec3 v_ray_dir;
+
+        void main() {
+            v_uv = a_pos * 0.5 + 0.5;
+            float aspect = max(u_resolution.x, 1.0) / max(u_resolution.y, 1.0);
+            float tan_half_fov = tan(radians(45.0) * 0.5);
+
+            vec3 local_dir = normalize(vec3(
+                a_pos.x * aspect * tan_half_fov,
+                (-u_y_sign * a_pos.y) * tan_half_fov,
+                -1.0
+            ));
+
+            float cp = cos(u_cam_pitch);
+            float sp = sin(u_cam_pitch);
+            vec3 pitched = vec3(
+                local_dir.x,
+                local_dir.y * cp - local_dir.z * sp,
+                local_dir.y * sp + local_dir.z * cp
+            );
+
+            float cy = cos(-u_cam_yaw);
+            float sy = sin(-u_cam_yaw);
+            v_ray_dir = normalize(vec3(
+                pitched.x * cy + pitched.z * sy,
+                pitched.y,
+                -pitched.x * sy + pitched.z * cy
+            ));
+
+            gl_Position = vec4(a_pos, 0.0, 1.0);
+        }"#;
+
+        let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+        gl.shader_source(vs, vs_src);
+        gl.compile_shader(vs);
+        if !gl.get_shader_compile_status(vs) {
+            eprintln!("[dimwm] bg vertex shader error: {}", gl.get_shader_info_log(vs));
+            gl.delete_shader(vs);
+            return None;
+        }
+
+        let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+        gl.shader_source(fs, fs_src);
+        gl.compile_shader(fs);
+        if !gl.get_shader_compile_status(fs) {
+            eprintln!("[dimwm] bg fragment shader error: {}", gl.get_shader_info_log(fs));
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            return None;
+        }
+
+        let program = gl.create_program().ok()?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+
+        if !gl.get_program_link_status(program) {
+            eprintln!("[dimwm] bg shader link error: {}", gl.get_program_info_log(program));
+            gl.delete_program(program);
+            return None;
+        }
+
+        Some(BgShaderProgram {
+            program,
+            u_time: gl.get_uniform_location(program, "u_time"),
+            u_resolution: gl.get_uniform_location(program, "u_resolution"),
+            u_cam_yaw: gl.get_uniform_location(program, "u_cam_yaw"),
+            u_cam_pitch: gl.get_uniform_location(program, "u_cam_pitch"),
+            u_cam_dist: gl.get_uniform_location(program, "u_cam_dist"),
+            u_cam_pos: gl.get_uniform_location(program, "u_cam_pos"),
+            u_y_sign: gl.get_uniform_location(program, "u_y_sign"),
+        })
+    }
+
+    pub unsafe fn reload_bg_shader(&mut self, gl: &glow::Context, src: Option<&str>) {
+        if let Some(old) = self.bg_shader.take() {
+            gl.delete_program(old.program);
+        }
+        if let Some(code) = src {
+            self.bg_shader = Self::compile_bg_shader(gl, code);
+        }
+    }
+
+    pub unsafe fn new(gl: &glow::Context, bg_src: Option<&str>) -> Self {
+        let vs_src = r#"#version 300 es
+        layout(location = 0) in vec3 a_pos;
+        layout(location = 1) in vec2 a_uv;
+        uniform mat4 u_mvp;
+        uniform float u_flip_v;
+        out vec2 v_uv;
+        out vec2 v_raw_uv;
+        void main() {
+            v_raw_uv = a_uv;
+            v_uv = vec2(a_uv.x, mix(a_uv.y, 1.0 - a_uv.y, u_flip_v));
+            gl_Position = u_mvp * vec4(a_pos, 1.0);
+        }"#;
+
+        let fs_src = r#"#version 300 es
+        precision mediump float;
+        in vec2 v_uv;
+        in vec2 v_raw_uv;
+        uniform sampler2D u_tex;
+        uniform int u_mode;
+        uniform float u_alpha;
+        uniform float u_focus;
+        uniform float u_hover;
+        uniform float u_time;
+        uniform float u_aspect;
+        out vec4 frag_color;
+
+        float sd_round_box(vec2 p, vec2 b, float r) {
+            vec2 q = abs(p) - b + r;
+            return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        }
+
+        void main() {
+            if (u_mode == 1) {
+                vec2 p = (v_raw_uv * 2.0 - 1.0) * vec2(u_aspect, 1.0);
+                vec2 half_b = vec2(u_aspect, 1.0);
+                float radius = 0.032;
+                float d = sd_round_box(p, half_b, radius);
+
+                float aa = fwidth(d);
+                float mask = 1.0 - smoothstep(-aa, aa, d);
+                if (mask <= 0.005) discard;
+
+                vec4 tex_col = texture(u_tex, v_uv);
+
+                float glow_strength = clamp(u_focus * 0.85 + u_hover * 0.45, 0.0, 1.0);
+                float border_w = mix(0.004, 0.014, glow_strength);
+                float border_band = smoothstep(-border_w - aa, -border_w * 0.35, d) * mask;
+
+                float angle = atan(p.y, p.x);
+                float shimmer = sin(angle * 2.0 + u_time * 2.6) * 0.5 + 0.5;
+                vec3 col_blue = vec3(0.36, 0.81, 0.98);
+                vec3 col_pink = vec3(0.96, 0.66, 0.72);
+                vec3 col_white = vec3(1.0, 0.98, 1.0);
+                vec3 rim_col = mix(col_blue, col_pink, shimmer);
+                rim_col = mix(rim_col, col_white, pow(sin(angle * 3.0 - u_time * 3.4) * 0.5 + 0.5, 3.0) * 0.65);
+
+                vec3 final_rgb = mix(tex_col.rgb, rim_col, border_band * (0.25 + 0.75 * glow_strength));
+                float final_a = max(tex_col.a, border_band * (0.35 + 0.65 * glow_strength)) * mask * u_alpha;
+                frag_color = vec4(final_rgb, final_a);
+            } else if (u_mode == 2) {
+                vec2 p = v_raw_uv * 2.0 - 1.0;
+                float d = length(p);
+                if (d > 1.0) discard;
+                frag_color = d > 0.65 ? vec4(0.1, 0.1, 0.15, 0.95) : vec4(1.0, 0.95, 1.0, 1.0);
+            } else if (u_mode == 3) {
+                frag_color = texture(u_tex, v_uv);
+            } else {
+                frag_color = vec4(0.85, 0.25, 0.55, u_alpha);
+            }
+        }"#;
+
+        let program = gl.create_program().unwrap();
+        let vs = gl.create_shader(glow::VERTEX_SHADER).unwrap();
+        gl.shader_source(vs, vs_src);
+        gl.compile_shader(vs);
+        assert!(gl.get_shader_compile_status(vs), "{}", gl.get_shader_info_log(vs));
+
+        let fs = gl.create_shader(glow::FRAGMENT_SHADER).unwrap();
+        gl.shader_source(fs, fs_src);
+        gl.compile_shader(fs);
+        assert!(gl.get_shader_compile_status(fs), "{}", gl.get_shader_info_log(fs));
+
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        assert!(gl.get_program_link_status(program), "{}", gl.get_program_info_log(program));
+
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+
+        let vertices: [f32; 20] = [
+            -QUAD_HALF_W, -QUAD_HALF_H, 0.0,  0.0, 0.0,
+             QUAD_HALF_W, -QUAD_HALF_H, 0.0,  1.0, 0.0,
+             QUAD_HALF_W,  QUAD_HALF_H, 0.0,  1.0, 1.0,
+            -QUAD_HALF_W,  QUAD_HALF_H, 0.0,  0.0, 1.0,
+        ];
+        let indices: [u32; 6] = [0, 1, 2, 2, 3, 0];
+
+        let vao = gl.create_vertex_array().unwrap();
+        let vbo = gl.create_buffer().unwrap();
+        let ebo = gl.create_buffer().unwrap();
+
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            std::slice::from_raw_parts(vertices.as_ptr() as *const u8, vertices.len() * 4),
+            glow::STATIC_DRAW,
+        );
+
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.buffer_data_u8_slice(
+            glow::ELEMENT_ARRAY_BUFFER,
+            std::slice::from_raw_parts(indices.as_ptr() as *const u8, indices.len() * 4),
+            glow::STATIC_DRAW,
+        );
+
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+        gl.bind_vertex_array(None);
+
+        let bg_verts: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+        let bg_vao = gl.create_vertex_array().unwrap();
+        let bg_vbo = gl.create_buffer().unwrap();
+        gl.bind_vertex_array(Some(bg_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(bg_vbo));
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            std::slice::from_raw_parts(bg_verts.as_ptr() as *const u8, bg_verts.len() * 4),
+            glow::STATIC_DRAW,
+        );
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+        gl.bind_vertex_array(None);
+
+        let fbo = gl.create_framebuffer().unwrap();
+        let bg_fbo = gl.create_framebuffer().unwrap();
+
+        let hud_tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(hud_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        let empty = vec![0u8; (HUD_W * HUD_H * 4) as usize];
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA as i32,
+            HUD_W,
+            HUD_H,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&empty)),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
+        let u_mvp = gl.get_uniform_location(program, "u_mvp");
+        let u_flip_v = gl.get_uniform_location(program, "u_flip_v");
+        let u_tex = gl.get_uniform_location(program, "u_tex");
+        let u_mode = gl.get_uniform_location(program, "u_mode");
+        let u_alpha = gl.get_uniform_location(program, "u_alpha");
+        let u_focus = gl.get_uniform_location(program, "u_focus");
+        let u_hover = gl.get_uniform_location(program, "u_hover");
+        let u_time = gl.get_uniform_location(program, "u_time");
+        let u_aspect = gl.get_uniform_location(program, "u_aspect");
+
+        let bg_shader = bg_src.and_then(|s| Self::compile_bg_shader(gl, s));
+
+        Self {
+            program,
+            bg_shader,
+            vao,
+            bg_vao,
+            fbo,
+            bg_fbo,
+            bg_cache: None,
+            hud_tex,
+            hud_cached: None,
+            u_mvp,
+            u_flip_v,
+            u_tex,
+            u_mode,
+            u_alpha,
+            u_focus,
+            u_hover,
+            u_time,
+            u_aspect,
+        }
+    }
+
+    pub fn render_hud(
+        &mut self,
+        renderer: &mut GlowRenderer,
+        hud_state: &HudState,
+        win_size: Size<i32, Physical>,
+        is_tty: bool,
+    ) {
+        if win_size.w < HUD_W + 32 || win_size.h < HUD_H + 32 {
+            return;
+        }
+
+        let needs_upload = self.hud_cached.as_ref() != Some(hud_state);
+        let rgba_opt = if needs_upload {
+            self.hud_cached = Some(hud_state.clone());
+            Some(rasterize_hud_rgba(hud_state))
+        } else {
+            None
+        };
+
+        let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
+        let flip_v = if is_tty { 0.0_f32 } else { 1.0_f32 };
+        let margin = 20.0_f32;
+        let cx = win_size.w as f32 - margin - (HUD_W as f32 * 0.5);
+        let cy = margin + (HUD_H as f32 * 0.5);
+
+        let ndc_x = (2.0 * cx / win_size.w as f32) - 1.0;
+        let ndc_y = y_sign * ((2.0 * cy / win_size.h as f32) - 1.0);
+        let scale = Vec3::new(
+            (HUD_W as f32 / win_size.w as f32) / QUAD_HALF_W,
+            (HUD_H as f32 / win_size.h as f32) / QUAD_HALF_H,
+            1.0,
+        );
+        let mvp = Mat4::from_scale_rotation_translation(
+            scale,
+            Quat::IDENTITY,
+            Vec3::new(ndc_x, ndc_y, 0.0),
+        );
+
+        let _ = renderer.with_context(|gl| unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.viewport(0, 0, win_size.w, win_size.h);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.hud_tex));
+
+            if let Some(ref rgba) = rgba_opt {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    HUD_W,
+                    HUD_H,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+            }
+
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            if let Some(ref loc) = self.u_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(ref loc) = self.u_flip_v {
+                gl.uniform_1_f32(Some(loc), flip_v);
+            }
+            if let Some(ref loc) = self.u_mvp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &mvp.to_cols_array());
+            }
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
+
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        });
+    }
+}
+
+fn render_surface_to_tex2d(
+    renderer: &mut GlowRenderer,
+    surface: &WlSurface,
+    cache: &mut Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    saved_origin: &mut (f64, f64),
+    dirty: &mut bool,
+    closing: bool,
+) -> Result<Option<(u32, Size<i32, Logical>, Point<i32, Logical>)>, Box<dyn std::error::Error>> {
+    if closing || !*dirty {
+        if let Some((buf_sz, ref tex)) = cache {
+            let orig = Point::from((saved_origin.0 as i32, saved_origin.1 as i32));
+            return Ok(Some((tex.tex_id(), (buf_sz.w, buf_sz.h).into(), orig)));
+        }
+        if closing {
+            return Ok(None);
+        }
+    }
+
+    let mut elements = render_elements_from_surface_tree::<
+        GlowRenderer,
+        WaylandSurfaceRenderElement<GlowRenderer>,
+    >(
+        renderer,
+        surface,
+        (0, 0),
+        1.0,
+        1.0,
+        Kind::Unspecified,
+    );
+
+    if elements.is_empty() {
+        return Ok(None);
+    }
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for elem in &elements {
+        let g = elem.geometry(1.0.into());
+        min_x = min_x.min(g.loc.x);
+        min_y = min_y.min(g.loc.y);
+        max_x = max_x.max(g.loc.x + g.size.w);
+        max_y = max_y.max(g.loc.y + g.size.h);
+    }
+    if min_x > max_x || min_y > max_y {
+        return Ok(None);
+    }
+
+    let origin_x = min_x.min(0);
+    let origin_y = min_y.min(0);
+    if origin_x != 0 || origin_y != 0 {
+        elements = render_elements_from_surface_tree::<
+            GlowRenderer,
+            WaylandSurfaceRenderElement<GlowRenderer>,
+        >(
+            renderer,
+            surface,
+            (-origin_x, -origin_y),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        );
+    }
+
+    let tex_w = (max_x - origin_x).max(1);
+    let tex_h = (max_y - origin_y).max(1);
+    let buf_size: Size<i32, BufferCoord> = (tex_w, tex_h).into();
+
+    if cache.as_ref().map(|(s, _)| *s) != Some(buf_size) {
+        let tex = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+        *cache = Some((buf_size, tex));
+    }
+
+    let (_, ref mut tex) = cache.as_mut().unwrap();
+    let phys_size: Size<i32, Physical> = (tex_w, tex_h).into();
+    let damage = Rectangle::from_size(phys_size);
+
+    {
+        let mut fb = renderer.bind(tex)?;
+        let mut frame = renderer.render(&mut fb, phys_size, Transform::Normal)?;
+        frame.clear(Color32F::TRANSPARENT, &[damage])?;
+        draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
+        let _ = frame.finish()?;
+    }
+
+    *saved_origin = (origin_x as f64, origin_y as f64);
+    *dirty = false;
+    Ok(Some((
+        tex.tex_id(),
+        (tex_w, tex_h).into(),
+        (origin_x, origin_y).into(),
+    )))
+}
+
+struct DrawCall {
+    sort_depth: f32,
+    tex_id: Option<u32>,
+    mvp: Mat4,
+    alpha: f32,
+    focus: f32,
+    hover: f32,
+    aspect: f32,
+}
+
+pub(crate) fn read_fbo_rgba(
+    renderer: &mut GlowRenderer,
+    pipeline: &Gl3dPipeline,
+    target_tex_id: u32,
+    w: i32,
+    h: i32,
+    flip_vertical: bool,
+) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let row_bytes = (w * 4) as usize;
+    let mut raw = vec![0u8; row_bytes * h as usize];
+
+    let res = renderer.with_context(|gl| unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
+        let native_target =
+            glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id).unwrap());
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(native_target),
+            0,
+        );
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            0,
+            0,
+            w,
+            h,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut raw)),
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    });
+
+    if res.is_err() {
+        return None;
+    }
+
+    if flip_vertical {
+        let mut flipped = vec![0u8; raw.len()];
+        for y in 0..h as usize {
+            let src_off = (h as usize - 1 - y) * row_bytes;
+            let dst_off = y * row_bytes;
+            flipped[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&raw[src_off..src_off + row_bytes]);
+        }
+        Some(flipped)
+    } else {
+        Some(raw)
+    }
+}
+
+pub(crate) fn save_screenshot_and_copy(rgba: Vec<u8>, w: u32, h: u32, socket_name: &str) {
+    let socket_name = socket_name.to_owned();
+    thread::spawn(move || {
+        let pic_dir = std::env::var("HOME")
+            .map(|home| PathBuf::from(home).join("Pictures"))
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let _ = fs::create_dir_all(&pic_dir);
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = pic_dir.join(format!("dimwm_{ts}.png"));
+
+        if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+            if img.save(&path).is_ok() {
+                println!("[dimwm] screenshot saved: {}", path.display());
+                if let Ok(png_bytes) = fs::read(&path) {
+                    if let Ok(mut child) = Command::new("wl-copy")
+                        .arg("-t")
+                        .arg("image/png")
+                        .env("WAYLAND_DISPLAY", &socket_name)
+                        .stdin(Stdio::piped())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&png_bytes);
+                        }
+                        let _ = child.wait();
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_3d_offscreen(
+    renderer: &mut GlowRenderer,
+    pipeline: &mut Gl3dPipeline,
+    offscreen_tex: &mut Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    windows: &mut [Window3D],
+    layers: &mut [Layer3D],
+    popups: &mut [Popup3D],
+    focused_idx: usize,
+    vp: Mat4,
+    cam_pos: Vec3,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    cam_dist: f32,
+    bg_color: [f32; 3],
+    elapsed_secs: f32,
+    cursor_pos: (f64, f64),
+    is_tty: bool,
+    win_size: Size<i32, Physical>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let buf_size: Size<i32, BufferCoord> = (win_size.w, win_size.h).into();
+    let mut draw_calls = Vec::new();
+
+    for win in windows.iter_mut() {
+        let surf = win.surface.wl_surface().clone();
+        let tex_info = render_surface_to_tex2d(
+            renderer,
+            &surf,
+            &mut win.offscreen,
+            &mut win.tex_origin,
+            &mut win.dirty,
+            win.closing,
+        )?;
+        let tex_id = if let Some((id, sz, _orig)) = tex_info {
+            win.tex_logical_size = (sz.w as f64, sz.h as f64);
+            Some(id)
+        } else {
+            None
+        };
+
+        let (world_pos, rot, scale) = win.transform_parts(cam_dist, elapsed_secs);
+        let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
+        draw_calls.push(DrawCall {
+            sort_depth: (world_pos - cam_pos).length(),
+            tex_id,
+            mvp: vp * model,
+            alpha: win.alpha(),
+            focus: win.focus_anim,
+            hover: win.hover_anim,
+            aspect: win.aspect(),
+        });
+    }
+
+    for popup in popups.iter_mut() {
+        let surf = popup.surface.wl_surface().clone();
+        if let Some((_id, sz, _orig)) = render_surface_to_tex2d(
+            renderer,
+            &surf,
+            &mut popup.offscreen,
+            &mut popup.tex_origin,
+            &mut popup.dirty,
+            false,
+        )? {
+            popup.tex_logical_size = (sz.w as f64, sz.h as f64);
+            popup.visible = true;
+        } else {
+            popup.visible = false;
+        }
+    }
+
+    for p_idx in 0..popups.len() {
+        let Some((_, ref tex)) = popups[p_idx].offscreen else {
+            continue;
+        };
+        let tex_id = tex.tex_id();
+        if let Some((model, depth, aspect)) = compute_popup_model(
+            p_idx,
+            popups,
+            windows,
+            focused_idx,
+            cam_pos,
+            cam_dist,
+            elapsed_secs,
+        ) {
+            draw_calls.push(DrawCall {
+                sort_depth: depth,
+                tex_id: Some(tex_id),
+                mvp: vp * model,
+                alpha: popups[p_idx].spawn_t.clamp(0.0, 1.0),
+                focus: 1.0,
+                hover: 0.0,
+                aspect,
+            });
+        }
+    }
+
+    draw_calls.sort_by(|a, b| {
+        b.sort_depth
+            .partial_cmp(&a.sort_depth)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for (i, layer) in layers.iter_mut().enumerate() {
+        let surf = layer.surface.wl_surface().clone();
+        if let Some((id, sz, _orig)) = render_surface_to_tex2d(
+            renderer,
+            &surf,
+            &mut layer.offscreen,
+            &mut layer.tex_origin,
+            &mut layer.dirty,
+            false,
+        )? {
+            layer.tex_logical_size = (sz.w as f64, sz.h as f64);
+            layer.update_size(sz.w, sz.h);
+            let model = layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i);
+            draw_calls.push(DrawCall {
+                sort_depth: 1.5,
+                tex_id: Some(id),
+                mvp: vp * model,
+                alpha: layer.spawn_t.clamp(0.0, 1.0),
+                focus: 1.0,
+                hover: 0.0,
+                aspect: layer.aspect(),
+            });
+        }
+    }
+
+    if offscreen_tex.as_ref().map(|(s, _)| *s) != Some(buf_size) {
+        let tex = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+        *offscreen_tex = Some((buf_size, tex));
+    }
+
+    let bg_buf_size: Size<i32, BufferCoord> =
+        ((win_size.w / 4).max(1), (win_size.h / 4).max(1)).into();
+    if pipeline.bg_cache.as_ref().map(|(s, _)| *s) != Some(bg_buf_size) {
+        let tex = renderer.create_buffer(Fourcc::Abgr8888, bg_buf_size)?;
+        pipeline.bg_cache = Some((bg_buf_size, tex));
+    }
+    let bg_tex_id = pipeline.bg_cache.as_ref().unwrap().1.tex_id();
+
+    let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
+    let flip_v = if is_tty { 1.0_f32 } else { 0.0_f32 };
+
+    let ndc_x = (2.0 * cursor_pos.0 as f32 / win_size.w as f32) - 1.0;
+    let ndc_y = y_sign * ((2.0 * cursor_pos.1 as f32 / win_size.h as f32) - 1.0);
+    let cursor_r = 9.0_f32;
+    let cursor_scale = Vec3::new(
+        (cursor_r / win_size.w as f32) / QUAD_HALF_W,
+        (cursor_r / win_size.h as f32) / QUAD_HALF_H,
+        1.0,
+    );
+    let cursor_mvp = Mat4::from_scale_rotation_translation(
+        cursor_scale,
+        Quat::IDENTITY,
+        Vec3::new(ndc_x, ndc_y, 0.0),
+    );
+
+    let target_tex_id = offscreen_tex.as_ref().unwrap().1.tex_id();
+
+    renderer.with_context(|gl| unsafe {
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::DEPTH_TEST);
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
+        let native_target =
+            glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id).unwrap());
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(native_target),
+            0,
+        );
+
+        if let Some(ref bg) = pipeline.bg_shader {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.bg_fbo));
+            let native_bg = glow::NativeTexture(std::num::NonZeroU32::new(bg_tex_id).unwrap());
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(native_bg),
+                0,
+            );
+            gl.viewport(0, 0, bg_buf_size.w, bg_buf_size.h);
+            gl.disable(glow::BLEND);
+
+            gl.use_program(Some(bg.program));
+            gl.bind_vertex_array(Some(pipeline.bg_vao));
+            if let Some(ref loc) = bg.u_time {
+                gl.uniform_1_f32(Some(loc), elapsed_secs);
+            }
+            if let Some(ref loc) = bg.u_resolution {
+                gl.uniform_2_f32(Some(loc), bg_buf_size.w as f32, bg_buf_size.h as f32);
+            }
+            if let Some(ref loc) = bg.u_cam_yaw {
+                gl.uniform_1_f32(Some(loc), cam_yaw);
+            }
+            if let Some(ref loc) = bg.u_cam_pitch {
+                gl.uniform_1_f32(Some(loc), cam_pitch);
+            }
+            if let Some(ref loc) = bg.u_cam_dist {
+                gl.uniform_1_f32(Some(loc), cam_dist);
+            }
+            if let Some(ref loc) = bg.u_cam_pos {
+                gl.uniform_3_f32(Some(loc), cam_pos.x, cam_pos.y, cam_pos.z);
+            }
+            if let Some(ref loc) = bg.u_y_sign {
+                gl.uniform_1_f32(Some(loc), y_sign);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(None);
+
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(pipeline.bg_fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pipeline.fbo));
+            gl.blit_framebuffer(
+                0,
+                0,
+                bg_buf_size.w,
+                bg_buf_size.h,
+                0,
+                0,
+                win_size.w,
+                win_size.h,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        } else {
+            gl.viewport(0, 0, win_size.w, win_size.h);
+            gl.clear_color(bg_color[0], bg_color[1], bg_color[2], 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
+        gl.viewport(0, 0, win_size.w, win_size.h);
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+        gl.use_program(Some(pipeline.program));
+        gl.bind_vertex_array(Some(pipeline.vao));
+        gl.active_texture(glow::TEXTURE0);
+        if let Some(ref loc) = pipeline.u_tex {
+            gl.uniform_1_i32(Some(loc), 0);
+        }
+        if let Some(ref loc) = pipeline.u_flip_v {
+            gl.uniform_1_f32(Some(loc), flip_v);
+        }
+        if let Some(ref loc) = pipeline.u_time {
+            gl.uniform_1_f32(Some(loc), elapsed_secs);
+        }
+
+        for dc in draw_calls {
+            if let Some(ref loc) = pipeline.u_mvp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &dc.mvp.to_cols_array());
+            }
+            if let Some(ref loc) = pipeline.u_alpha {
+                gl.uniform_1_f32(Some(loc), dc.alpha);
+            }
+            if let Some(ref loc) = pipeline.u_focus {
+                gl.uniform_1_f32(Some(loc), dc.focus);
+            }
+            if let Some(ref loc) = pipeline.u_hover {
+                gl.uniform_1_f32(Some(loc), dc.hover);
+            }
+            if let Some(ref loc) = pipeline.u_aspect {
+                gl.uniform_1_f32(Some(loc), dc.aspect);
+            }
+
+            if let Some(id) = dc.tex_id {
+                let native_tex = glow::NativeTexture(std::num::NonZeroU32::new(id).unwrap());
+                gl.bind_texture(glow::TEXTURE_2D, Some(native_tex));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                if let Some(ref loc) = pipeline.u_mode {
+                    gl.uniform_1_i32(Some(loc), 1);
+                }
+            } else if let Some(ref loc) = pipeline.u_mode {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+        }
+
+        if is_tty {
+            if let Some(ref loc) = pipeline.u_mvp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &cursor_mvp.to_cols_array());
+            }
+            if let Some(ref loc) = pipeline.u_mode {
+                gl.uniform_1_i32(Some(loc), 2);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+        }
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_vertex_array(None);
+        gl.use_program(None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        for _ in 0..8 {
+            if gl.get_error() == glow::NO_ERROR {
+                break;
+            }
+        }
+    })?;
+
+    Ok(())
+}

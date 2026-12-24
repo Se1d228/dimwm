@@ -1,0 +1,63 @@
+# dimwm
+###### an expansion of what a wm can be
+
+## important warning
+this is ***entirely vibecoded software*** with an ***experimental concept***. i'm serious, this has not been tested anywhere outside of my own PC.
+
+you probably **WILL NOT** be able to daily drive this. i myself do, but 3d workspaces are an experiment not a thing proven to be daily drivable.
+
+if you do decide to daily this, good luck and thank you.
+
+## what it is
+
+**dimwm** is an experimental 3d wayland compositor, written in rust using smithay. the main point is to expand one dimension further from other compositors: when [niri](https://github.com/niri-wm/niri) made 1d possible and [driftwm](https://github.com/malbiruk/driftwm) made 2d possible, dimwm attempts to make 3d possible.
+
+the only few 3D compositors i've seen are far from being fully realized. dimwm attempts to fix that - you get complete freedom in moving and rotating both your windows and your camera.
+
+## configuration and compiling
+
+dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite easy to understand, but in case, here's what some parts mean:
+
+- `mod = "super"` : specifies what the `Mod` key is an alias to in keybinds
+
+- `fps = X` : specifies a capped framerate. 0 implies the maximum your monitor can produce.
+
+- `window_size = [X,Y]` : specifies width and height of a window spawned by default.
+
+- `spawn_dist = X.X` : distance of a window spawned by default from the camera, default to around 2
+
+- `bg_shader = "X"` : path to a GLSL shader used as the background for dimwm
+
+the other ones are pretty obvious i assume.
+
+compiling dimwm is very easy and can be done in 2 lines of shell.
+
+```bash
+git clone https://github.com/skerrixx/dimwm && cd dimwm
+cargo build --release
+```
+
+running dimwm after that is `./target/release/dimwm`
+
+## advantages
+
+dimwm has quite some advantages over other wms:
+
+- a truly infinite workspace: until someone creates a 4d compositor with unknown means, a 3d compositor is the most space you can have.
+
+- low-ish ram usage: from usage experience on my pc with arch linux and 16gb total ram, dimwm idles at about 680 to 900 megabytes of used ram.
+
+- super easy to rice: dimwm uses a toml format with keybind formats defined by `bind = MODS, KEY, ACTION`. due to relying on mouse controls heavily in a lot of places, dimwm allows you to change the mouse-based controls too! (haven't seen this in other wms i used)
+
+
+## what it lacks
+
+*.. everything.* dimwm lacks pretty much tens of wayland protocols needed to run a lot of apps (though x11 apps run quite well using xwayland-satellite on dimwm!), uses quite a lot of gpu power, and is overall probably very buggy.
+
+## what you can do
+
+test the wm! it's not that hard to understand that, due to being vibecoded, dimwm probably contains a wild amount of bugs that just haven't been noticed yet because of personal usage by 1 person.
+
+if you have your own AI or can code yourself, feel free to use them to find those bugs and suggest fixes! (i would really appreciate that)
+
+if you want to improve the readme, feel free to do that too! i will always need better documentation

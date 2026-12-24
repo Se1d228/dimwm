@@ -1,0 +1,672 @@
+use glam::{Mat4, Quat, Vec3};
+use smithay::{
+    backend::renderer::gles::GlesTexture,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Buffer as BufferCoord, Logical, Physical, Rectangle, Size},
+    wayland::{
+        compositor::with_states,
+        shell::{
+            wlr_layer::LayerSurface,
+            xdg::{PopupSurface, ToplevelSurface, XdgPopupSurfaceData},
+        },
+    },
+};
+
+pub(crate) const REF_WIN_W: f32 = 900.0;
+pub(crate) const REF_WIN_H: f32 = 650.0;
+pub(crate) const QUAD_HALF_W: f32 = 0.8;
+pub(crate) const QUAD_HALF_H: f32 = 0.55;
+pub(crate) const FOV_Y_DEG: f32 = 45.0;
+
+fn ease_out_back(x: f32) -> f32 {
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    let t = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+fn ease_in_back(x: f32) -> f32 {
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    let t = x.clamp(0.0, 1.0);
+    c3 * t * t * t - c1 * t * t
+}
+
+pub(crate) fn dir_from_yaw_pitch(yaw: f32, pitch: f32) -> Vec3 {
+    Vec3::new(
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+        -yaw.cos() * pitch.cos(),
+    )
+    .normalize()
+}
+
+pub(crate) struct Saved3DState {
+    pub pos: Vec3,
+    pub orientation: Quat,
+    pub logical_size: (i32, i32),
+    pub was_fullscreen: bool,
+}
+
+pub(crate) struct Window3D {
+    pub surface: ToplevelSurface,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub orientation: Quat,
+    pub ang_vel: Vec3,
+    pub logical_size: (f64, f64),
+    pub tex_logical_size: (f64, f64),
+    pub tex_origin: (f64, f64),
+    pub target_scale: (f32, f32),
+    pub cur_scale: (f32, f32),
+    pub offscreen: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    pub dirty: bool,
+
+    // Stretch / theater fullscreen modes
+    pub is_fullscreen: bool,
+    pub is_stretched: bool,
+    pub saved_3d: Option<Saved3DState>,
+    pub fullscreen_t: f32,
+
+    // Animation states
+    pub spawn_t: f32,
+    pub close_t: f32,
+    pub closing: bool,
+    pub focus_anim: f32,
+    pub hover_anim: f32,
+    pub hover_tilt: (f32, f32),
+    pub target_hover_tilt: (f32, f32),
+    pub drag_bank: f32,
+    pub drag_pitch_vel: f32,
+    pub phase: f32,
+}
+
+impl Window3D {
+    pub fn new(
+        surface: ToplevelSurface,
+        pos: Vec3,
+        yaw: f32,
+        pitch: f32,
+        w: i32,
+        h: i32,
+        phase: f32,
+    ) -> Self {
+        let orientation = (Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch)).normalize();
+        let mut win = Self {
+            surface,
+            pos,
+            vel: Vec3::ZERO,
+            orientation,
+            ang_vel: Vec3::ZERO,
+            logical_size: (w as f64, h as f64),
+            tex_logical_size: (w as f64, h as f64),
+            tex_origin: (0.0, 0.0),
+            target_scale: (1.0, 1.0),
+            cur_scale: (0.05, 0.05),
+            offscreen: None,
+            dirty: true,
+            is_fullscreen: false,
+            is_stretched: false,
+            saved_3d: None,
+            fullscreen_t: 0.0,
+            spawn_t: 0.0,
+            close_t: 0.0,
+            closing: false,
+            focus_anim: 1.0,
+            hover_anim: 0.0,
+            hover_tilt: (0.0, 0.0),
+            target_hover_tilt: (0.0, 0.0),
+            drag_bank: 0.0,
+            drag_pitch_vel: 0.0,
+            phase,
+        };
+        win.update_size(w, h);
+        win.cur_scale = (win.target_scale.0 * 0.1, win.target_scale.1 * 0.1);
+        win
+    }
+
+    pub fn update_size(&mut self, w: i32, h: i32) {
+        if w > 0 && h > 0 {
+            if self.logical_size != (w as f64, h as f64) {
+                self.dirty = true;
+            }
+            self.logical_size = (w as f64, h as f64);
+            self.target_scale = (
+                (w as f32 / REF_WIN_W).clamp(0.12, 3.6),
+                (h as f32 / REF_WIN_H).clamp(0.08, 3.6),
+            );
+        }
+    }
+
+    pub fn start_closing(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            self.close_t = 0.0;
+        }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.closing && self.close_t >= 1.0
+    }
+
+    pub fn half_extents(&self) -> Vec3 {
+        Vec3::new(
+            (self.cur_scale.0 * QUAD_HALF_W).max(0.08),
+            (self.cur_scale.1 * QUAD_HALF_H).max(0.06),
+            0.09,
+        )
+    }
+
+    pub fn step_physics(&mut self, dt: f32, is_grabbed: bool) {
+        if self.closing {
+            self.vel = Vec3::ZERO;
+            self.ang_vel = Vec3::ZERO;
+            return;
+        }
+
+        if self.is_fullscreen {
+            self.vel = Vec3::ZERO;
+            self.ang_vel = Vec3::ZERO;
+            return;
+        }
+
+        // Integrate linear inertia after release (pointer drives position while grabbed)
+        if !is_grabbed {
+            self.pos += self.vel * dt;
+        }
+
+        // Integrate angular velocity continuously during both grab and inertial coasting
+        let ang_speed = self.ang_vel.length();
+        if ang_speed > 1e-4 {
+            let axis = self.ang_vel / ang_speed;
+            let dq = Quat::from_axis_angle(axis, ang_speed * dt);
+            self.orientation = (dq * self.orientation).normalize();
+        }
+
+        // Slower angular damping while grabbed, smooth deceleration once released
+        let lin_damp = (-5.5 * dt).exp();
+        let ang_damp = if is_grabbed {
+            (-3.2 * dt).exp()
+        } else {
+            (-6.5 * dt).exp()
+        };
+        self.vel *= lin_damp;
+        self.ang_vel *= ang_damp;
+
+        if self.vel.length_squared() < 1e-6 {
+            self.vel = Vec3::ZERO;
+        }
+        if self.ang_vel.length_squared() < 1e-6 {
+            self.ang_vel = Vec3::ZERO;
+        }
+    }
+
+    pub fn step_anim(&mut self, dt: f32, is_focused: bool, is_hovered: bool) {
+        let fast = 1.0 - (-16.0 * dt).exp();
+        let med = 1.0 - (-11.0 * dt).exp();
+        let bank_decay = 1.0 - (-10.0 * dt).exp();
+
+        if self.spawn_t < 1.0 {
+            self.spawn_t = (self.spawn_t + dt * 2.4).min(1.0);
+        }
+        if self.closing {
+            self.close_t = (self.close_t + dt * 3.1).min(1.0);
+        }
+
+        let target_fs = if self.is_fullscreen && !self.closing {
+            1.0
+        } else {
+            0.0
+        };
+        self.fullscreen_t += (target_fs - self.fullscreen_t) * fast;
+
+        let target_focus = if is_focused && !self.closing && !self.is_fullscreen {
+            1.0
+        } else {
+            0.0
+        };
+        let target_hover = if is_hovered && !self.closing && !self.is_fullscreen {
+            1.0
+        } else {
+            0.0
+        };
+        self.focus_anim += (target_focus - self.focus_anim) * med;
+        self.hover_anim += (target_hover - self.hover_anim) * fast;
+
+        self.cur_scale.0 += (self.target_scale.0 - self.cur_scale.0) * fast;
+        self.cur_scale.1 += (self.target_scale.1 - self.cur_scale.1) * fast;
+
+        let goal_tilt = if is_hovered && !self.closing && !self.is_fullscreen {
+            self.target_hover_tilt
+        } else {
+            (0.0, 0.0)
+        };
+        self.hover_tilt.0 += (goal_tilt.0 - self.hover_tilt.0) * fast;
+        self.hover_tilt.1 += (goal_tilt.1 - self.hover_tilt.1) * fast;
+
+        self.drag_bank += (0.0 - self.drag_bank) * bank_decay;
+        self.drag_pitch_vel += (0.0 - self.drag_pitch_vel) * bank_decay;
+    }
+
+    pub fn alpha(&self) -> f32 {
+        let spawn_a = (self.spawn_t * 1.8).clamp(0.0, 1.0);
+        let close_a = if self.closing {
+            (1.0 - self.close_t * 1.15).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        spawn_a * close_a
+    }
+
+    pub fn aspect(&self) -> f32 {
+        (self.cur_scale.0 * QUAD_HALF_W) / (self.cur_scale.1 * QUAD_HALF_H).max(0.001)
+    }
+
+    pub fn transform_parts(&self, cam_dist: f32, elapsed: f32) -> (Vec3, Quat, Vec3) {
+        let spawn_e = ease_out_back(self.spawn_t);
+        let close_e = if self.closing {
+            ease_in_back(self.close_t)
+        } else {
+            0.0
+        };
+
+        let wobble_damp = (1.0 - self.fullscreen_t).clamp(0.0, 1.0);
+        let float_yaw = (elapsed * 1.15 + self.phase).sin() * 0.008 * wobble_damp;
+        let float_pitch = (elapsed * 1.55 + self.phase * 1.7).cos() * 0.008 * wobble_damp;
+        let float_roll = (elapsed * 0.95 + self.phase * 0.6).sin() * 0.007 * wobble_damp;
+
+        let spawn_spin_y = (1.0 - spawn_e) * std::f32::consts::TAU;
+        let spawn_tilt_x = (1.0 - spawn_e) * -0.55;
+        let close_spin_z = close_e * std::f32::consts::TAU * 1.5;
+        let close_spin_y = close_e * std::f32::consts::PI;
+
+        let tilt_y = float_yaw + spawn_spin_y + close_spin_y + self.hover_tilt.0 * 0.14;
+        let tilt_x = float_pitch - close_e * 0.45 + spawn_tilt_x - self.hover_tilt.1 * 0.14
+            + self.drag_pitch_vel * wobble_damp;
+        let roll_z = float_roll + self.drag_bank * wobble_damp + close_spin_z;
+
+        let local_anim_rot = Quat::from_rotation_y(tilt_y)
+            * Quat::from_rotation_x(tilt_x)
+            * Quat::from_rotation_z(roll_z);
+        let rot = (self.orientation * local_anim_rot).normalize();
+
+        let normal = self.orientation * Vec3::Z;
+        let pull = (self.focus_anim * 0.28 + self.hover_anim * 0.10 - cam_dist) * wobble_damp;
+        let spawn_push = (1.0 - spawn_e) * 2.4;
+        let close_push = close_e * 3.0;
+        let pos = self.pos + normal * (pull - spawn_push - close_push);
+
+        let scale_mult = spawn_e.max(0.01)
+            * (1.0 - close_e).max(0.0)
+            * (1.0 + self.focus_anim * 0.035 * wobble_damp);
+        let scale = Vec3::new(
+            self.cur_scale.0 * scale_mult,
+            self.cur_scale.1 * scale_mult,
+            1.0,
+        );
+
+        (pos, rot, scale)
+    }
+
+    pub fn model_matrix(&self, cam_dist: f32, elapsed: f32) -> Mat4 {
+        let (pos, rot, scale) = self.transform_parts(cam_dist, elapsed);
+        Mat4::from_scale_rotation_translation(scale, rot, pos)
+    }
+
+    pub fn is_visible(&self, vp: Mat4, cam_dist: f32, elapsed: f32) -> bool {
+        let model = self.model_matrix(cam_dist, elapsed);
+        let corners = [
+            Vec3::ZERO,
+            Vec3::new(-QUAD_HALF_W, -QUAD_HALF_H, 0.0),
+            Vec3::new(QUAD_HALF_W, -QUAD_HALF_H, 0.0),
+            Vec3::new(QUAD_HALF_W, QUAD_HALF_H, 0.0),
+            Vec3::new(-QUAD_HALF_W, QUAD_HALF_H, 0.0),
+        ];
+
+        for c in corners {
+            let world = model.transform_point3(c);
+            let clip = vp * world.extend(1.0);
+            if clip.w > 0.05 {
+                let nx = clip.x / clip.w;
+                let ny = clip.y / clip.w;
+                if nx.abs() <= 1.05 && ny.abs() <= 1.05 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn screen_center_dist_sq(&self, vp: Mat4, cam_dist: f32, elapsed: f32) -> Option<f32> {
+        let (pos, _, _) = self.transform_parts(cam_dist, elapsed);
+        let clip = vp * pos.extend(1.0);
+        if clip.w <= 0.05 {
+            return None;
+        }
+        let nx = clip.x / clip.w;
+        let ny = clip.y / clip.w;
+        Some(nx * nx + ny * ny)
+    }
+}
+
+/// Checks and resolves collisions between two oriented 3D bounding boxes (OBB via SAT).
+pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: Option<usize>) {
+    let n = windows.len();
+    if n < 2 {
+        return;
+    }
+
+    for _iter in 0..3 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if windows[i].closing
+                    || windows[j].closing
+                    || windows[i].is_fullscreen
+                    || windows[j].is_fullscreen
+                {
+                    continue;
+                }
+
+                let pos_a = windows[i].pos;
+                let pos_b = windows[j].pos;
+                let ext_a = windows[i].half_extents();
+                let ext_b = windows[j].half_extents();
+
+                // Broad-phase bounding sphere rejection
+                let r_sum = ext_a.length() + ext_b.length();
+                if (pos_b - pos_a).length_squared() > r_sum * r_sum {
+                    continue;
+                }
+
+                let rot_a = windows[i].orientation;
+                let rot_b = windows[j].orientation;
+                let axes_a = [rot_a * Vec3::X, rot_a * Vec3::Y, rot_a * Vec3::Z];
+                let axes_b = [rot_b * Vec3::X, rot_b * Vec3::Y, rot_b * Vec3::Z];
+
+                let t_vec = pos_b - pos_a;
+                let mut min_pen = f32::MAX;
+                let mut best_axis = Vec3::X;
+                let mut separated = false;
+
+                // Test the 6 principal face axes of both windows
+                for &axis in axes_a.iter().chain(axes_b.iter()) {
+                    let len_sq = axis.length_squared();
+                    if len_sq < 1e-6 {
+                        continue;
+                    }
+                    let u = axis / len_sq.sqrt();
+                    let ra = ext_a.x * axes_a[0].dot(u).abs()
+                        + ext_a.y * axes_a[1].dot(u).abs()
+                        + ext_a.z * axes_a[2].dot(u).abs();
+                    let rb = ext_b.x * axes_b[0].dot(u).abs()
+                        + ext_b.y * axes_b[1].dot(u).abs()
+                        + ext_b.z * axes_b[2].dot(u).abs();
+                    let dist = t_vec.dot(u).abs();
+                    let pen = (ra + rb) - dist;
+
+                    if pen <= 0.0 {
+                        separated = true;
+                        break;
+                    }
+                    if pen < min_pen {
+                        min_pen = pen;
+                        best_axis = if t_vec.dot(u) >= 0.0 { u } else { -u };
+                    }
+                }
+
+                if separated || min_pen <= 0.0 || min_pen == f32::MAX {
+                    continue;
+                }
+
+                let (w_a, w_b) = if grabbed_idx == Some(i) {
+                    (0.0, 1.0)
+                } else if grabbed_idx == Some(j) {
+                    (1.0, 0.0)
+                } else {
+                    (0.5, 0.5)
+                };
+
+                let push = best_axis * (min_pen * 1.02);
+                windows[i].pos -= push * w_a;
+                windows[j].pos += push * w_b;
+
+                // Impulse exchange along the collision normal
+                let rel_vel = windows[j].vel - windows[i].vel;
+                let vel_along_normal = rel_vel.dot(best_axis);
+                if vel_along_normal < 0.0 {
+                    let restitution = 0.42;
+                    let impulse = -(1.0 + restitution) * vel_along_normal;
+                    windows[i].vel -= best_axis * (impulse * w_a);
+                    windows[j].vel += best_axis * (impulse * w_b);
+
+                    // Subtle rotational torque on off-center impacts
+                    let spin_kick = (impulse * 0.65).clamp(-2.5, 2.5);
+                    if w_b > 0.0 {
+                        let normal_b = windows[j].orientation * Vec3::Z;
+                        windows[j].ang_vel += best_axis.cross(normal_b) * spin_kick * 0.35;
+                    }
+                    if w_a > 0.0 {
+                        let normal_a = windows[i].orientation * Vec3::Z;
+                        windows[i].ang_vel -= best_axis.cross(normal_a) * spin_kick * 0.35;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct Layer3D {
+    pub surface: LayerSurface,
+    pub logical_size: (f64, f64),
+    pub tex_logical_size: (f64, f64),
+    pub tex_origin: (f64, f64),
+    pub quad_scale: (f32, f32),
+    pub offscreen: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    pub dirty: bool,
+    pub spawn_t: f32,
+}
+
+impl Layer3D {
+    pub fn update_size(&mut self, w: i32, h: i32) {
+        if w > 0 && h > 0 {
+            if self.logical_size != (w as f64, h as f64) {
+                self.dirty = true;
+            }
+            self.logical_size = (w as f64, h as f64);
+            self.quad_scale = (
+                (w as f32 / REF_WIN_W).clamp(0.08, 1.6),
+                (h as f32 / REF_WIN_H).clamp(0.05, 1.6),
+            );
+        }
+    }
+
+    pub fn step_anim(&mut self, dt: f32) {
+        if self.spawn_t < 1.0 {
+            self.spawn_t = (self.spawn_t + dt * 3.2).min(1.0);
+        }
+    }
+
+    pub fn aspect(&self) -> f32 {
+        (self.quad_scale.0 * QUAD_HALF_W) / (self.quad_scale.1 * QUAD_HALF_H).max(0.001)
+    }
+
+    pub fn model_matrix(&self, cam_pos: Vec3, cam_yaw: f32, cam_pitch: f32, stack_idx: usize) -> Mat4 {
+        let e = ease_out_back(self.spawn_t);
+        let hud_radius = 1.75_f32 + (1.0 - e) * 0.8;
+        let pitch_offset = -(stack_idx as f32) * 0.14 + (1.0 - e) * 0.25;
+        let p = (cam_pitch + pitch_offset).clamp(-1.2, 1.2);
+        let dir = dir_from_yaw_pitch(cam_yaw, p);
+        let pos = cam_pos + dir * hud_radius;
+        let rot = Quat::from_rotation_y(-cam_yaw) * Quat::from_rotation_x(p);
+        let scale = Vec3::new(self.quad_scale.0 * e, self.quad_scale.1 * e, 1.0);
+        Mat4::from_scale_rotation_translation(scale, rot, pos)
+    }
+}
+
+pub(crate) struct Popup3D {
+    pub surface: PopupSurface,
+    pub rel_rect: Rectangle<i32, Logical>,
+    pub tex_logical_size: (f64, f64),
+    pub tex_origin: (f64, f64),
+    pub visible: bool,
+    pub offscreen: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    pub dirty: bool,
+    pub spawn_t: f32,
+}
+
+impl Popup3D {
+    pub fn new(surface: PopupSurface, rel_rect: Rectangle<i32, Logical>) -> Self {
+        let init_w = rel_rect.size.w.max(1) as f64;
+        let init_h = rel_rect.size.h.max(1) as f64;
+        Self {
+            surface,
+            rel_rect,
+            tex_logical_size: (init_w, init_h),
+            tex_origin: (0.0, 0.0),
+            visible: false,
+            offscreen: None,
+            dirty: true,
+            spawn_t: 0.0,
+        }
+    }
+
+    pub fn step_anim(&mut self, dt: f32) {
+        if self.spawn_t < 1.0 {
+            self.spawn_t = (self.spawn_t + dt * 5.5).min(1.0);
+        }
+    }
+
+    pub fn ease(&self) -> f32 {
+        ease_out_back(self.spawn_t)
+    }
+}
+
+fn popup_parent(surface: &PopupSurface) -> Option<WlSurface> {
+    with_states(surface.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgPopupSurfaceData>()
+            .and_then(|data| data.lock().unwrap().parent.clone())
+    })
+}
+
+pub(crate) fn compute_popup_model(
+    popup_idx: usize,
+    popups: &[Popup3D],
+    windows: &[Window3D],
+    focused_idx: usize,
+    cam_pos: Vec3,
+    cam_dist: f32,
+    elapsed: f32,
+) -> Option<(Mat4, f32, f32)> {
+    let popup = popups.get(popup_idx)?;
+    if !popup.visible || !popup.surface.alive() {
+        return None;
+    }
+
+    let mut cur_parent = popup_parent(&popup.surface);
+    let mut acc_x = popup.rel_rect.loc.x as f32;
+    let mut acc_y = popup.rel_rect.loc.y as f32;
+    let mut depth_level = 1_usize;
+
+    for _ in 0..8 {
+        let Some(ref p_surf) = cur_parent else {
+            break;
+        };
+        if let Some(parent_p) = popups.iter().find(|pp| pp.surface.wl_surface() == p_surf) {
+            acc_x += parent_p.rel_rect.loc.x as f32;
+            acc_y += parent_p.rel_rect.loc.y as f32;
+            depth_level += 1;
+            cur_parent = popup_parent(&parent_p.surface);
+        } else {
+            break;
+        }
+    }
+
+    let parent_win = cur_parent
+        .as_ref()
+        .and_then(|root_surf| windows.iter().find(|w| w.surface.wl_surface() == root_surf))
+        .or_else(|| windows.get(focused_idx))?;
+
+    let parent_w = parent_win.tex_logical_size.0.max(1.0) as f32;
+    let parent_h = parent_win.tex_logical_size.1.max(1.0) as f32;
+    let pop_w = popup.tex_logical_size.0.max(1.0) as f32;
+    let pop_h = popup.tex_logical_size.1.max(1.0) as f32;
+
+    let ease = popup.ease();
+    let (p_pos, p_rot, p_scale) = parent_win.transform_parts(cam_dist, elapsed);
+
+    let cx_log = acc_x + popup.tex_origin.0 as f32 + pop_w * 0.5;
+    let cy_log = acc_y + popup.tex_origin.1 as f32 + pop_h * 0.5;
+    let u = (cx_log - parent_win.tex_origin.0 as f32) / parent_w;
+    let v = (cy_log - parent_win.tex_origin.1 as f32) / parent_h;
+
+    let local_x = (u * 2.0 - 1.0) * QUAD_HALF_W * p_scale.x;
+    let local_y = (1.0 - v * 2.0) * QUAD_HALF_H * p_scale.y;
+    let z_lift = 0.035 * (depth_level as f32) + (1.0 - ease) * 0.12;
+
+    let world_pos = p_pos + p_rot * Vec3::new(local_x, local_y, z_lift);
+    let sx = (p_scale.x * (pop_w / parent_w) * ease).max(0.005);
+    let sy = (p_scale.y * (pop_h / parent_h) * ease).max(0.005);
+    let scale = Vec3::new(sx, sy, 1.0);
+    let aspect = (sx * QUAD_HALF_W) / (sy * QUAD_HALF_H).max(0.001);
+    let depth = (world_pos - cam_pos).length();
+
+    Some((
+        Mat4::from_scale_rotation_translation(scale, p_rot, world_pos),
+        depth,
+        aspect,
+    ))
+}
+
+pub(crate) fn compute_view_proj(
+    size: Size<i32, Physical>,
+    cam_pos: Vec3,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    is_tty: bool,
+) -> Mat4 {
+    let aspect = size.w.max(1) as f32 / size.h.max(1) as f32;
+    let mut proj = Mat4::perspective_rh_gl(FOV_Y_DEG.to_radians(), aspect, 0.05, 100.0);
+    if is_tty {
+        proj.y_axis.y = -proj.y_axis.y;
+    }
+    let dir = dir_from_yaw_pitch(cam_yaw, cam_pitch);
+    let view = Mat4::look_at_rh(cam_pos, cam_pos + dir, Vec3::Y);
+    proj * view
+}
+
+pub(crate) fn raycast_quad(
+    ray_orig: Vec3,
+    ray_dir: Vec3,
+    inv_model: Mat4,
+    tex_logical_size: (f64, f64),
+    tex_origin: (f64, f64),
+) -> Option<(f32, (f64, f64), (f32, f32))> {
+    let local_orig = inv_model.transform_point3(ray_orig);
+    let local_dir = inv_model.transform_vector3(ray_dir);
+    if local_dir.z.abs() < 1e-6 {
+        return None;
+    }
+    let t = -local_orig.z / local_dir.z;
+    if t <= 0.0 {
+        return None;
+    }
+    let hit = local_orig + local_dir * t;
+    if hit.x.abs() <= QUAD_HALF_W && hit.y.abs() <= QUAD_HALF_H {
+        let nx = hit.x / QUAD_HALF_W;
+        let ny = hit.y / QUAD_HALF_H;
+        let u = ((nx + 1.0) * 0.5) as f64;
+        let v = ((1.0 - ny) * 0.5) as f64;
+        Some((
+            t,
+            (
+                tex_origin.0 + u * tex_logical_size.0,
+                tex_origin.1 + v * tex_logical_size.1,
+            ),
+            (nx, ny),
+        ))
+    } else {
+        None
+    }
+}

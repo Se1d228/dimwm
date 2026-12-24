@@ -1,0 +1,893 @@
+use std::{fs, path::PathBuf};
+
+use smithay::input::keyboard::{keysyms, Keysym, ModifiersState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainMod {
+    Super,
+    Alt,
+    Ctrl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Exec(String),
+    Screenshot,
+    ToggleRecord,
+    PauseRecord,
+    CloseWindow,
+    FocusNext,
+    FocusPrev,
+    YawLeft,
+    YawRight,
+    ResizeUp,
+    ResizeDown,
+    ResizeLeft,
+    ResizeRight,
+    ZoomIn,
+    ZoomOut,
+    ResetView,
+    Fullscreen,
+    StretchScreen,
+    SnapTile,
+    ReloadConfig,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseButton {
+    None,
+    Left,
+    Right,
+    Middle,
+    Side1,
+    Side2,
+    Code(u32),
+}
+
+impl MouseButton {
+    pub fn matches_code(self, code: u32) -> bool {
+        match self {
+            MouseButton::None => false,
+            MouseButton::Left => code == 0x110,   // BTN_LEFT
+            MouseButton::Right => code == 0x111,  // BTN_RIGHT
+            MouseButton::Middle => code == 0x112, // BTN_MIDDLE
+            MouseButton::Side1 => code == 0x113,  // BTN_SIDE
+            MouseButton::Side2 => code == 0x114,  // BTN_EXTRA
+            MouseButton::Code(c) => code == c,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    CameraLook,
+    MoveFreehand,
+    MoveOrbit,
+    RotateFree,
+    RotateX,
+    RotateY,
+    RotateZ,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModMask {
+    pub main: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl ModMask {
+    pub fn from_modifiers(m: &ModifiersState, main_mod: MainMod) -> Self {
+        let main = match main_mod {
+            MainMod::Super => m.logo,
+            MainMod::Alt => m.alt,
+            MainMod::Ctrl => m.ctrl,
+        };
+        Self {
+            main,
+            shift: m.shift,
+            ctrl: m.ctrl,
+            alt: m.alt,
+        }
+    }
+
+    pub fn has_any(self) -> bool {
+        self.main || self.shift || self.ctrl || self.alt
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Keybind {
+    pub mods: ModMask,
+    pub keysym: Keysym,
+    pub key_label: String,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MouseBind {
+    pub mods: ModMask,
+    pub extra_key: Option<Keysym>,
+    pub button: MouseButton,
+    pub action: MouseAction,
+}
+
+pub(crate) struct Config {
+    pub main_mod: MainMod,
+    pub fps: u32,
+    pub window_size: (i32, i32),
+    pub spawn_dist: f32,
+    pub mouse_sens: f32,
+    pub xkb_layout: String,
+    pub xkb_options: String,
+    pub bg_color: [f32; 3],
+    pub bg_shader_source: Option<String>,
+    pub binds: Vec<Keybind>,
+    pub mouse_binds: Vec<MouseBind>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            main_mod: MainMod::Super,
+            fps: 180,
+            window_size: (1150, 780),
+            spawn_dist: 2.12,
+            mouse_sens: 0.0025,
+            xkb_layout: "us,ru".to_string(),
+            xkb_options: "grp:alt_shift_toggle".to_string(),
+            bg_color: [0.06, 0.06, 0.09],
+            bg_shader_source: Some(default_shader_code()),
+            binds: default_binds(),
+            mouse_binds: default_mouse_binds(),
+        }
+    }
+}
+
+fn default_shader_code() -> String {
+    r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec3 v_ray_dir;
+uniform float u_time;
+uniform vec2 u_resolution;
+uniform vec3 u_cam_pos;
+out vec4 frag_color;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 4; i++) {
+        v += amp * noise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+void main() {
+    vec3 rd = normalize(v_ray_dir);
+    float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+
+    vec3 c_bot  = vec3(0.73, 0.89, 0.99);
+    vec3 c_mid  = vec3(0.95, 0.81, 0.89);
+    vec3 c_top  = vec3(0.83, 0.86, 0.99);
+    vec3 sky = mix(c_bot, c_mid, smoothstep(0.08, 0.52, h));
+    sky = mix(sky, c_top, smoothstep(0.52, 0.96, h));
+
+    float band = exp(-pow((rd.y - 0.04) * 3.8, 2.0));
+    sky += vec3(0.11, 0.08, 0.12) * band;
+
+    float up_mask = smoothstep(-0.18, 0.35, rd.y);
+    if (up_mask > 0.001) {
+        vec2 uv = rd.xz / (max(rd.y, 0.08) + 0.32) + u_cam_pos.xz * 0.08;
+        float t = u_time * 0.025;
+        float n1 = fbm(uv * 1.45 + vec2(t, -t * 0.6));
+        float n2 = fbm(uv * 2.85 - vec2(t * 0.7, t * 0.9) + n1 * 1.15);
+        float cloud = smoothstep(0.46, 0.80, n1 * 0.62 + n2 * 0.45);
+        vec3 cloud_col = mix(vec3(0.99, 0.95, 0.98), vec3(0.88, 0.96, 1.0), n2);
+        sky = mix(sky, cloud_col, cloud * 0.55 * up_mask);
+    }
+
+    float g_mask = smoothstep(0.02, -0.25, rd.y);
+    if (g_mask > 0.001 && rd.y < -0.005) {
+        float dist = (1.65 + u_cam_pos.y) / max(-rd.y, 0.02);
+        if (dist > 0.0 && dist < 38.0) {
+            vec2 gp = u_cam_pos.xz + rd.xz * dist;
+            vec2 cell = abs(fract(gp * 0.85 - 0.5) - 0.5) / max(fwidth(gp * 0.85), vec2(0.001));
+            float line = 1.0 - min(min(cell.x, cell.y), 1.0);
+            float fade = exp(-dist * 0.085) * g_mask;
+            vec3 grid_col = mix(vec3(0.55, 0.84, 0.98), vec3(0.96, 0.68, 0.80), 0.5 + 0.5 * sin(gp.x * 0.35 + u_time * 0.6));
+            sky = mix(sky, grid_col, line * fade * 0.42);
+        }
+    }
+
+    float v = length(v_uv - 0.5);
+    sky *= 1.0 - v * v * 0.14;
+    frag_color = vec4(sky, 1.0);
+}
+"#
+    .to_string()
+}
+
+fn default_config_text() -> String {
+    r##"# dimwm configuration
+# Reload live with Mod + Shift + R without restarting the session.
+
+mod = "super" # super | alt | ctrl
+fps = 180
+window_size = [1150, 780]
+spawn_dist = 2.12
+mouse_sens = 0.0025
+
+# XKB keyboard layouts (toggle with Alt + Shift)
+xkb_layout = "us,ru"
+xkb_options = "grp:alt_shift_toggle"
+
+# Custom GLSL fragment shader for the 3D background (path or "none")
+bg_shader = "~/.config/dimwm/bg.glsl"
+
+# Solid fallback background color when bg_shader = "none"
+bg_color = "#101018"
+
+# 3D mouse bindings: mouse_bind = MODS, BUTTON, ACTION
+# Buttons: none, lmb, rmb, mmb, side1, side2
+# Actions: camera_look, move_freehand, move_orbit, rotate_free, rotate_x, rotate_y, rotate_z
+mouse_bind = Mod, none, camera_look
+mouse_bind = Mod, lmb, move_freehand
+mouse_bind = Mod, rmb, move_orbit
+mouse_bind = Mod, mmb, rotate_free
+mouse_bind = Mod, side1, rotate_y
+mouse_bind = Mod, side2, rotate_x
+mouse_bind = Mod + Z, none, rotate_y
+mouse_bind = Mod + X, none, rotate_x
+mouse_bind = Mod + C, none, rotate_z
+
+# Keyboard bindings: bind = MODS, KEY, ACTION
+# Modifiers: Mod, Super, Shift, Ctrl, Alt, None
+# Actions:
+#   exec <cmd>, screenshot, toggle_record, pause_record,
+#   close, focus_next, focus_prev, yaw_left, yaw_right,
+#   resize_up, resize_down, resize_left, resize_right,
+#   zoom_in, zoom_out, reset_view,
+#   fullscreen, stretch_screen, snap_tile,
+#   reload_config, exit
+bind = Mod, Return, exec alacritty
+bind = Mod, Space, exec fuzzel
+bind = Mod, E, exec thunar
+bind = Mod, B, exec firefox
+bind = Mod, S, screenshot
+bind = Mod, R, toggle_record
+bind = Mod + Shift, P, pause_record
+bind = Mod, Q, close
+bind = Mod, F, fullscreen
+bind = Mod + Alt, F, stretch_screen
+bind = Mod, T, snap_tile
+bind = Mod, Tab, focus_next
+bind = Mod + Shift, Tab, focus_prev
+bind = Mod, Left, yaw_left
+bind = Mod, Right, yaw_right
+bind = Mod + Shift, Up, resize_up
+bind = Mod + Shift, Down, resize_down
+bind = Mod + Shift, Left, resize_left
+bind = Mod + Shift, Right, resize_right
+bind = Mod, equal, zoom_in
+bind = Mod, minus, zoom_out
+bind = Mod, 0, reset_view
+bind = Mod + Shift, R, reload_config
+bind = Mod + Shift, E, exit
+"##
+    .to_string()
+}
+
+fn default_binds() -> Vec<Keybind> {
+    let raw = [
+        ("Mod", "Return", "exec alacritty"),
+        ("Mod", "Space", "exec fuzzel"),
+        ("Mod", "E", "exec thunar"),
+        ("Mod", "B", "exec firefox"),
+        ("Mod", "S", "screenshot"),
+        ("Mod", "R", "toggle_record"),
+        ("Mod + Shift", "P", "pause_record"),
+        ("Mod", "Q", "close"),
+        ("Mod", "F", "fullscreen"),
+        ("Mod + Alt", "F", "stretch_screen"),
+        ("Mod", "T", "snap_tile"),
+        ("Mod", "Tab", "focus_next"),
+        ("Mod + Shift", "Tab", "focus_prev"),
+        ("Mod", "Left", "yaw_left"),
+        ("Mod", "Right", "yaw_right"),
+        ("Mod + Shift", "Up", "resize_up"),
+        ("Mod + Shift", "Down", "resize_down"),
+        ("Mod + Shift", "Left", "resize_left"),
+        ("Mod + Shift", "Right", "resize_right"),
+        ("Mod", "equal", "zoom_in"),
+        ("Mod", "minus", "zoom_out"),
+        ("Mod", "0", "reset_view"),
+        ("Mod + Shift", "R", "reload_config"),
+        ("Mod + Shift", "E", "exit"),
+    ];
+    raw.into_iter()
+        .filter_map(|(m, k, a)| parse_bind_parts(m, k, a))
+        .collect()
+}
+
+fn default_mouse_binds() -> Vec<MouseBind> {
+    let raw = [
+        ("Mod", "none", "camera_look"),
+        ("Mod", "lmb", "move_freehand"),
+        ("Mod", "rmb", "move_orbit"),
+        ("Mod", "mmb", "rotate_free"),
+        ("Mod", "side1", "rotate_y"),
+        ("Mod", "side2", "rotate_x"),
+        ("Mod + Z", "none", "rotate_y"),
+        ("Mod + X", "none", "rotate_x"),
+        ("Mod + C", "none", "rotate_z"),
+    ];
+    raw.into_iter()
+        .filter_map(|(m, b, a)| parse_mouse_bind_parts(m, b, a))
+        .collect()
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn config_dir() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".config"))
+                .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        })
+        .join("dimwm")
+}
+
+impl Config {
+    pub fn main_mod_label(&self) -> &'static str {
+        match self.main_mod {
+            MainMod::Super => "Super",
+            MainMod::Alt => "Alt",
+            MainMod::Ctrl => "Ctrl",
+        }
+    }
+
+    pub fn is_mod_active(&self, m: &ModifiersState) -> bool {
+        match self.main_mod {
+            MainMod::Super => m.logo,
+            MainMod::Alt => m.alt,
+            MainMod::Ctrl => m.ctrl,
+        }
+    }
+
+    pub fn recording_bind_labels(&self) -> (String, String) {
+        let mut pause_lbl = format!("{}+Shift+P", self.main_mod_label());
+        let mut stop_lbl = format!("{}+R", self.main_mod_label());
+        for b in &self.binds {
+            let mut parts = Vec::new();
+            if b.mods.main {
+                parts.push(self.main_mod_label());
+            }
+            if b.mods.ctrl && self.main_mod != MainMod::Ctrl {
+                parts.push("Ctrl");
+            }
+            if b.mods.alt && self.main_mod != MainMod::Alt {
+                parts.push("Alt");
+            }
+            if b.mods.shift {
+                parts.push("Shift");
+            }
+            parts.push(&b.key_label);
+            let joined = parts.join("+");
+            match b.action {
+                Action::PauseRecord => pause_lbl = joined,
+                Action::ToggleRecord => stop_lbl = joined,
+                _ => {}
+            }
+        }
+        (pause_lbl, stop_lbl)
+    }
+
+    pub fn load_or_create() -> Self {
+        let dir = config_dir();
+        let _ = fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let shader_path = dir.join("bg.glsl");
+
+        if !shader_path.exists() {
+            let _ = fs::write(&shader_path, default_shader_code());
+        }
+        if !cfg_path.exists() {
+            let _ = fs::write(&cfg_path, default_config_text());
+        } else if let Ok(existing) = fs::read_to_string(&cfg_path) {
+            let mut additions = String::new();
+            if !existing.contains("spawn_dist") {
+                additions.push_str("\nspawn_dist = 2.12");
+            }
+            if !existing.contains("mouse_bind") {
+                additions.push_str(
+                    "\n\n# 3D mouse bindings\n\
+                     mouse_bind = Mod, none, camera_look\n\
+                     mouse_bind = Mod, lmb, move_freehand\n\
+                     mouse_bind = Mod, rmb, move_orbit\n\
+                     mouse_bind = Mod, mmb, rotate_free\n\
+                     mouse_bind = Mod, side1, rotate_y\n\
+                     mouse_bind = Mod, side2, rotate_x\n\
+                     mouse_bind = Mod + Z, none, rotate_y\n\
+                     mouse_bind = Mod + X, none, rotate_x\n\
+                     mouse_bind = Mod + C, none, rotate_z",
+                );
+            }
+            if !additions.is_empty() {
+                let updated = format!("{}{}\n", existing.trim_end(), additions);
+                let _ = fs::write(&cfg_path, updated);
+            }
+        }
+
+        let mut cfg = Self::default();
+        let Ok(content) = fs::read_to_string(&cfg_path) else {
+            return cfg;
+        };
+
+        let mut parsed_binds = Vec::new();
+        let mut parsed_mouse_binds = Vec::new();
+        let mut custom_shader_path: Option<String> = None;
+
+        for raw_line in content.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            let unquoted = val.trim_matches('"').trim_matches('\'');
+
+            match key {
+                "mod" | "main_mod" | "mod_key" => match unquoted.to_ascii_uppercase().as_str() {
+                    "ALT" | "MOD1" => cfg.main_mod = MainMod::Alt,
+                    "CTRL" | "CONTROL" => cfg.main_mod = MainMod::Ctrl,
+                    _ => cfg.main_mod = MainMod::Super,
+                },
+                "fps" => {
+                    if let Ok(n) = unquoted.parse::<u32>() {
+                        cfg.fps = n;
+                    }
+                }
+                "window_size" => {
+                    if let Some((w, h)) = parse_int_pair(unquoted) {
+                        cfg.window_size = (w.clamp(320, 3840), h.clamp(240, 2160));
+                    }
+                }
+                "window_width" => {
+                    if let Ok(n) = unquoted.parse::<i32>() {
+                        cfg.window_size.0 = n.clamp(320, 3840);
+                    }
+                }
+                "window_height" => {
+                    if let Ok(n) = unquoted.parse::<i32>() {
+                        cfg.window_size.1 = n.clamp(240, 2160);
+                    }
+                }
+                "spawn_dist" | "window_dist" => {
+                    if let Ok(n) = unquoted.parse::<f32>() {
+                        cfg.spawn_dist = n.clamp(0.6, 15.0);
+                    }
+                }
+                "mouse_sens" => {
+                    if let Ok(n) = unquoted.parse::<f32>() {
+                        cfg.mouse_sens = n.clamp(0.0002, 0.05);
+                    }
+                }
+                "xkb_layout" => {
+                    cfg.xkb_layout = unquoted.to_string();
+                }
+                "xkb_options" => {
+                    cfg.xkb_options = unquoted.to_string();
+                }
+                "bg_color" => {
+                    if let Some(rgb) = parse_color(unquoted) {
+                        cfg.bg_color = rgb;
+                    }
+                }
+                "bg_shader" => {
+                    custom_shader_path = Some(unquoted.to_string());
+                }
+                "bind" => {
+                    if let Some(bind) = parse_bind_line(val) {
+                        parsed_binds.push(bind);
+                    }
+                }
+                "mouse_bind" => {
+                    if let Some(mbind) = parse_mouse_bind_line(val) {
+                        parsed_mouse_binds.push(mbind);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if parsed_binds.len() >= 5 {
+            for def in default_binds() {
+                let already_bound = parsed_binds
+                    .iter()
+                    .any(|b| b.mods == def.mods && b.keysym == def.keysym);
+                let action_exists = parsed_binds.iter().any(|b| b.action == def.action);
+                if !already_bound && !action_exists {
+                    parsed_binds.push(def);
+                }
+            }
+            cfg.binds = parsed_binds;
+        } else if !parsed_binds.is_empty() {
+            let mut merged = default_binds();
+            for custom in parsed_binds {
+                if let Some(slot) = merged
+                    .iter_mut()
+                    .find(|b| b.mods == custom.mods && b.keysym == custom.keysym)
+                {
+                    *slot = custom;
+                } else {
+                    merged.push(custom);
+                }
+            }
+            cfg.binds = merged;
+        }
+
+        if !parsed_mouse_binds.is_empty() {
+            cfg.mouse_binds = parsed_mouse_binds;
+        }
+
+        if let Some(sh) = custom_shader_path {
+            if sh.eq_ignore_ascii_case("none") || sh.is_empty() {
+                cfg.bg_shader_source = None;
+            } else {
+                let p = expand_tilde(&sh);
+                if let Ok(src) = fs::read_to_string(p) {
+                    cfg.bg_shader_source = Some(src);
+                }
+            }
+        }
+
+        cfg
+    }
+}
+
+fn parse_int_pair(s: &str) -> Option<(i32, i32)> {
+    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let (a, b) = inner.split_once(',')?;
+    let w = a.trim().parse::<i32>().ok()?;
+    let h = b.trim().parse::<i32>().ok()?;
+    Some((w, h))
+}
+
+fn parse_color(s: &str) -> Option<[f32; 3]> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+        return Some([r, g, b]);
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let nums: Vec<f32> = inner
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .collect();
+        if nums.len() == 3 {
+            return Some([
+                nums[0].clamp(0.0, 1.0),
+                nums[1].clamp(0.0, 1.0),
+                nums[2].clamp(0.0, 1.0),
+            ]);
+        }
+    }
+    None
+}
+
+fn parse_mod_tokens(mods_str: &str, allow_extra_key: bool) -> Option<(ModMask, Option<Keysym>)> {
+    let mut mods = ModMask {
+        main: false,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    let mut extra_key: Option<Keysym> = None;
+
+    for token in mods_str.split(|c: char| c == '+' || c.is_whitespace()) {
+        let t = token.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("NONE") {
+            continue;
+        }
+        match t.to_ascii_uppercase().as_str() {
+            "MOD" | "MAIN" | "SUPER" | "WIN" | "MOD4" => mods.main = true,
+            "SHIFT" => mods.shift = true,
+            "CTRL" | "CONTROL" => mods.ctrl = true,
+            "ALT" | "MOD1" => mods.alt = true,
+            _ => {
+                if allow_extra_key && extra_key.is_none() {
+                    extra_key = parse_keysym(t);
+                    if extra_key.is_none() {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((mods, extra_key))
+}
+
+fn parse_mouse_bind_line(val: &str) -> Option<MouseBind> {
+    let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
+    match parts.len() {
+        3 => parse_mouse_bind_parts(parts[0], parts[1], parts[2]),
+        2 => {
+            let combo = parts[0];
+            if let Some((mods_part, btn_part)) = combo.rsplit_once('+') {
+                if parse_mouse_button(btn_part.trim()).is_some() {
+                    return parse_mouse_bind_parts(mods_part, btn_part, parts[1]);
+                }
+            }
+            parse_mouse_bind_parts(combo, "none", parts[1])
+        }
+        _ => None,
+    }
+}
+
+fn parse_mouse_bind_parts(mods_str: &str, btn_str: &str, act_str: &str) -> Option<MouseBind> {
+    let (mods, extra_key) = parse_mod_tokens(mods_str, true)?;
+    let button = parse_mouse_button(btn_str.trim())?;
+    let action = parse_mouse_action(act_str.trim())?;
+
+    if !mods.has_any() && extra_key.is_none() && button == MouseButton::None {
+        return None;
+    }
+
+    Some(MouseBind {
+        mods,
+        extra_key,
+        button,
+        action,
+    })
+}
+
+fn parse_mouse_button(s: &str) -> Option<MouseButton> {
+    match s.to_ascii_lowercase().as_str() {
+        "" | "none" | "move" => Some(MouseButton::None),
+        "lmb" | "left" | "btn_left" | "mouse1" | "1" => Some(MouseButton::Left),
+        "rmb" | "right" | "btn_right" | "mouse2" | "2" => Some(MouseButton::Right),
+        "mmb" | "middle" | "btn_middle" | "mouse3" | "3" => Some(MouseButton::Middle),
+        "side1" | "side" | "back" | "btn_side" | "mouse4" | "4" => Some(MouseButton::Side1),
+        "side2" | "extra" | "forward" | "btn_extra" | "mouse5" | "5" => Some(MouseButton::Side2),
+        other => other.parse::<u32>().ok().map(MouseButton::Code),
+    }
+}
+
+fn parse_mouse_action(s: &str) -> Option<MouseAction> {
+    match s.to_ascii_lowercase().as_str() {
+        "camera_look" | "look" | "camera" => Some(MouseAction::CameraLook),
+        "move_freehand" | "freehand" | "move" | "drag" => Some(MouseAction::MoveFreehand),
+        "move_orbit" | "orbit" => Some(MouseAction::MoveOrbit),
+        "rotate_free" | "rotate" => Some(MouseAction::RotateFree),
+        "rotate_x" => Some(MouseAction::RotateX),
+        "rotate_y" => Some(MouseAction::RotateY),
+        "rotate_z" => Some(MouseAction::RotateZ),
+        _ => None,
+    }
+}
+
+fn parse_bind_line(val: &str) -> Option<Keybind> {
+    let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
+    match parts.len() {
+        3 => parse_bind_parts(parts[0], parts[1], parts[2]),
+        4 => {
+            let combined_act = format!("{} {}", parts[2], parts[3]);
+            parse_bind_parts(parts[0], parts[1], &combined_act)
+        }
+        2 => {
+            let combo = parts[0];
+            if let Some((mods_part, key_part)) = combo.rsplit_once('+') {
+                parse_bind_parts(mods_part, key_part, parts[1])
+            } else if let Some((mods_part, key_part)) = combo.rsplit_once(char::is_whitespace) {
+                parse_bind_parts(mods_part, key_part, parts[1])
+            } else {
+                parse_bind_parts("", combo, parts[1])
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_bind_parts(mods_str: &str, key_str: &str, act_str: &str) -> Option<Keybind> {
+    let (mods, _) = parse_mod_tokens(mods_str, false)?;
+    let key_clean = key_str.trim().trim_matches('"').trim_matches('\'');
+    let keysym = parse_keysym(key_clean)?;
+    let action = parse_action(act_str.trim().trim_matches('"').trim_matches('\''))?;
+
+    Some(Keybind {
+        mods,
+        keysym,
+        key_label: key_clean.to_string(),
+        action,
+    })
+}
+
+fn parse_action(s: &str) -> Option<Action> {
+    if let Some(cmd) = s.strip_prefix("exec ") {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() {
+            return Some(Action::Exec(trimmed.to_string()));
+        }
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "screenshot" => Some(Action::Screenshot),
+        "toggle_record" | "record" => Some(Action::ToggleRecord),
+        "pause_record" | "record_pause" => Some(Action::PauseRecord),
+        "close" | "close_window" | "killactive" => Some(Action::CloseWindow),
+        "focus_next" => Some(Action::FocusNext),
+        "focus_prev" => Some(Action::FocusPrev),
+        "yaw_left" => Some(Action::YawLeft),
+        "yaw_right" => Some(Action::YawRight),
+        "resize_up" => Some(Action::ResizeUp),
+        "resize_down" => Some(Action::ResizeDown),
+        "resize_left" => Some(Action::ResizeLeft),
+        "resize_right" => Some(Action::ResizeRight),
+        "zoom_in" => Some(Action::ZoomIn),
+        "zoom_out" => Some(Action::ZoomOut),
+        "reset_view" => Some(Action::ResetView),
+        "fullscreen" | "toggle_fullscreen" => Some(Action::Fullscreen),
+        "stretch_screen" | "stretch" | "maximize_screen" => Some(Action::StretchScreen),
+        "snap_tile" | "snap" | "tile_snap" => Some(Action::SnapTile),
+        "reload_config" | "reload" => Some(Action::ReloadConfig),
+        "exit" | "quit" => Some(Action::Exit),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_sym(sym: Keysym) -> Keysym {
+    let raw = sym.raw();
+    if (0x0041..=0x005A).contains(&raw) {
+        return Keysym::new(raw + 0x20);
+    }
+    if (0x0410..=0x042F).contains(&raw) {
+        return Keysym::new(raw + 0x20);
+    }
+    if raw == 0x0401 {
+        return Keysym::new(0x0451);
+    }
+    match raw {
+        0x0439 => Keysym::q,
+        0x0446 => Keysym::w,
+        0x0443 => Keysym::e,
+        0x043A => Keysym::r,
+        0x0435 => Keysym::t,
+        0x043D => Keysym::y,
+        0x0433 => Keysym::u,
+        0x0448 => Keysym::i,
+        0x0449 => Keysym::o,
+        0x0437 => Keysym::p,
+        0x0444 => Keysym::a,
+        0x044B => Keysym::s,
+        0x0432 => Keysym::d,
+        0x0430 => Keysym::f,
+        0x043F => Keysym::g,
+        0x0440 => Keysym::h,
+        0x043E => Keysym::j,
+        0x043B => Keysym::k,
+        0x0434 => Keysym::l,
+        0x044F => Keysym::z,
+        0x0447 => Keysym::x,
+        0x0441 => Keysym::c,
+        0x043C => Keysym::v,
+        0x0438 => Keysym::b,
+        0x0442 => Keysym::n,
+        0x044C => Keysym::m,
+        _ => sym,
+    }
+}
+
+fn parse_keysym(name: &str) -> Option<Keysym> {
+    let sym = match name.to_ascii_lowercase().as_str() {
+        "return" | "enter" => Keysym::Return,
+        "space" => Keysym::space,
+        "tab" => Keysym::Tab,
+        "escape" | "esc" => Keysym::Escape,
+        "backspace" => Keysym::BackSpace,
+        "left" => Keysym::Left,
+        "right" => Keysym::Right,
+        "up" => Keysym::Up,
+        "down" => Keysym::Down,
+        "equal" | "plus" | "=" => Keysym::equal,
+        "minus" | "-" => Keysym::minus,
+        "0" => Keysym::_0,
+        "1" => Keysym::_1,
+        "2" => Keysym::_2,
+        "3" => Keysym::_3,
+        "4" => Keysym::_4,
+        "5" => Keysym::_5,
+        "6" => Keysym::_6,
+        "7" => Keysym::_7,
+        "8" => Keysym::_8,
+        "9" => Keysym::_9,
+        "a" => Keysym::a,
+        "b" => Keysym::b,
+        "c" => Keysym::c,
+        "d" => Keysym::d,
+        "e" => Keysym::e,
+        "f" => Keysym::f,
+        "g" => Keysym::g,
+        "h" => Keysym::h,
+        "i" => Keysym::i,
+        "j" => Keysym::j,
+        "k" => Keysym::k,
+        "l" => Keysym::l,
+        "m" => Keysym::m,
+        "n" => Keysym::n,
+        "o" => Keysym::o,
+        "p" => Keysym::p,
+        "q" => Keysym::q,
+        "r" => Keysym::r,
+        "s" => Keysym::s,
+        "t" => Keysym::t,
+        "u" => Keysym::u,
+        "v" => Keysym::v,
+        "w" => Keysym::w,
+        "x" => Keysym::x,
+        "y" => Keysym::y,
+        "z" => Keysym::z,
+        "f1" => Keysym::F1,
+        "f2" => Keysym::F2,
+        "f3" => Keysym::F3,
+        "f4" => Keysym::F4,
+        "f5" => Keysym::F5,
+        "f6" => Keysym::F6,
+        "f7" => Keysym::F7,
+        "f8" => Keysym::F8,
+        "f9" => Keysym::F9,
+        "f10" => Keysym::F10,
+        "f11" => Keysym::F11,
+        "f12" => Keysym::F12,
+        _ => {
+            let raw = keysyms::KEY_NoSymbol;
+            let parsed = smithay::input::keyboard::xkb::keysym_from_name(name, 0);
+            if parsed.raw() == raw {
+                return None;
+            }
+            parsed
+        }
+    };
+    Some(normalize_sym(sym))
+}

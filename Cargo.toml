@@ -1,0 +1,36 @@
+[package]
+name = "dimwm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smithay = { git = "https://github.com/Smithay/smithay.git", default-features = false, features = [
+    "backend_winit",
+    "backend_udev",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_libinput",
+    "backend_session_libseat",
+    
+    "renderer_gl",
+    "renderer_glow",
+    "wayland_frontend",
+    "desktop",
+    "use_system_lib",
+] }
+glam = "0.27"
+glow = "0.16"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+libc = "0.2.192"
+
+[profile.release]
+opt-level = 3
+lto = "fat"          # or "thin" for faster compile times
+codegen-units = 1  # better cross-unit optimization, slower builds
+panic = "abort"    # drops unwinding tables/logic
+strip = true  # smaller binary (skip if you need local symbolicated crash dumps)
