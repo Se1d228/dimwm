@@ -45,7 +45,6 @@ pub(crate) struct Saved3DState {
     pub pos: Vec3,
     pub orientation: Quat,
     pub logical_size: (i32, i32),
-    pub was_fullscreen: bool,
 }
 
 pub(crate) struct Window3D {
@@ -388,13 +387,26 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
                 let mut best_axis = Vec3::X;
                 let mut separated = false;
 
-                // Test the 6 principal face axes of both windows
+                // Full 15-axis OBB SAT: 3 face axes from each box and 9 edge cross products.
+                let mut test_axes = [Vec3::ZERO; 15];
+                let mut axis_count = 0;
                 for &axis in axes_a.iter().chain(axes_b.iter()) {
-                    let len_sq = axis.length_squared();
-                    if len_sq < 1e-6 {
-                        continue;
+                    if axis.length_squared() > 1e-8 {
+                        test_axes[axis_count] = axis.normalize();
+                        axis_count += 1;
                     }
-                    let u = axis / len_sq.sqrt();
+                }
+                for &a in &axes_a {
+                    for &b in &axes_b {
+                        let cross = a.cross(b);
+                        if cross.length_squared() > 1e-8 {
+                            test_axes[axis_count] = cross.normalize();
+                            axis_count += 1;
+                        }
+                    }
+                }
+
+                for &u in &test_axes[..axis_count] {
                     let ra = ext_a.x * axes_a[0].dot(u).abs()
                         + ext_a.y * axes_a[1].dot(u).abs()
                         + ext_a.z * axes_a[2].dot(u).abs();
@@ -490,7 +502,13 @@ impl Layer3D {
         (self.quad_scale.0 * QUAD_HALF_W) / (self.quad_scale.1 * QUAD_HALF_H).max(0.001)
     }
 
-    pub fn model_matrix(&self, cam_pos: Vec3, cam_yaw: f32, cam_pitch: f32, stack_idx: usize) -> Mat4 {
+    pub fn transform_parts(
+        &self,
+        cam_pos: Vec3,
+        cam_yaw: f32,
+        cam_pitch: f32,
+        stack_idx: usize,
+    ) -> (Vec3, Quat, Vec3) {
         let e = ease_out_back(self.spawn_t);
         let hud_radius = 1.75_f32 + (1.0 - e) * 0.8;
         let pitch_offset = -(stack_idx as f32) * 0.14 + (1.0 - e) * 0.25;
@@ -499,6 +517,11 @@ impl Layer3D {
         let pos = cam_pos + dir * hud_radius;
         let rot = Quat::from_rotation_y(-cam_yaw) * Quat::from_rotation_x(p);
         let scale = Vec3::new(self.quad_scale.0 * e, self.quad_scale.1 * e, 1.0);
+        (pos, rot, scale)
+    }
+
+    pub fn model_matrix(&self, cam_pos: Vec3, cam_yaw: f32, cam_pitch: f32, stack_idx: usize) -> Mat4 {
+        let (pos, rot, scale) = self.transform_parts(cam_pos, cam_yaw, cam_pitch, stack_idx);
         Mat4::from_scale_rotation_translation(scale, rot, pos)
     }
 }
@@ -546,7 +569,7 @@ fn popup_parent(surface: &PopupSurface) -> Option<WlSurface> {
         states
             .data_map
             .get::<XdgPopupSurfaceData>()
-            .and_then(|data| data.lock().unwrap().parent.clone())
+            .and_then(|data| data.lock().unwrap_or_else(|e| e.into_inner()).parent.clone())
     })
 }
 
@@ -554,8 +577,11 @@ pub(crate) fn compute_popup_model(
     popup_idx: usize,
     popups: &[Popup3D],
     windows: &[Window3D],
+    layers: &[Layer3D],
     focused_idx: usize,
     cam_pos: Vec3,
+    cam_yaw: f32,
+    cam_pitch: f32,
     cam_dist: f32,
     elapsed: f32,
 ) -> Option<(Mat4, f32, f32)> {
@@ -583,23 +609,62 @@ pub(crate) fn compute_popup_model(
         }
     }
 
-    let parent_win = cur_parent
-        .as_ref()
-        .and_then(|root_surf| windows.iter().find(|w| w.surface.wl_surface() == root_surf))
-        .or_else(|| windows.get(focused_idx))?;
-
-    let parent_w = parent_win.tex_logical_size.0.max(1.0) as f32;
-    let parent_h = parent_win.tex_logical_size.1.max(1.0) as f32;
+    let mut parent_parts = None;
+    if let Some(root_surf) = cur_parent.as_ref() {
+        if let Some(win) = windows.iter().find(|w| w.surface.wl_surface() == root_surf) {
+            let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+            parent_parts = Some((
+                p_pos,
+                p_rot,
+                p_scale,
+                win.tex_logical_size.0.max(1.0) as f32,
+                win.tex_logical_size.1.max(1.0) as f32,
+                win.tex_origin.0 as f32,
+                win.tex_origin.1 as f32,
+            ));
+        } else if let Some((layer_idx, layer)) = layers
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.surface.wl_surface() == root_surf)
+        {
+            let (p_pos, p_rot, p_scale) =
+                layer.transform_parts(cam_pos, cam_yaw, cam_pitch, layer_idx);
+            parent_parts = Some((
+                p_pos,
+                p_rot,
+                p_scale,
+                layer.tex_logical_size.0.max(1.0) as f32,
+                layer.tex_logical_size.1.max(1.0) as f32,
+                layer.tex_origin.0 as f32,
+                layer.tex_origin.1 as f32,
+            ));
+        }
+    }
+    let parent_parts = parent_parts.or_else(|| {
+        windows.get(focused_idx).map(|win| {
+            let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+            (
+                p_pos,
+                p_rot,
+                p_scale,
+                win.tex_logical_size.0.max(1.0) as f32,
+                win.tex_logical_size.1.max(1.0) as f32,
+                win.tex_origin.0 as f32,
+                win.tex_origin.1 as f32,
+            )
+        })
+    })?;
+    let (p_pos, p_rot, p_scale, parent_w, parent_h, parent_origin_x, parent_origin_y) =
+        parent_parts;
     let pop_w = popup.tex_logical_size.0.max(1.0) as f32;
     let pop_h = popup.tex_logical_size.1.max(1.0) as f32;
 
     let ease = popup.ease();
-    let (p_pos, p_rot, p_scale) = parent_win.transform_parts(cam_dist, elapsed);
 
     let cx_log = acc_x + popup.tex_origin.0 as f32 + pop_w * 0.5;
     let cy_log = acc_y + popup.tex_origin.1 as f32 + pop_h * 0.5;
-    let u = (cx_log - parent_win.tex_origin.0 as f32) / parent_w;
-    let v = (cy_log - parent_win.tex_origin.1 as f32) / parent_h;
+    let u = (cx_log - parent_origin_x) / parent_w;
+    let v = (cy_log - parent_origin_y) / parent_h;
 
     let local_x = (u * 2.0 - 1.0) * QUAD_HALF_W * p_scale.x;
     let local_y = (1.0 - v * 2.0) * QUAD_HALF_H * p_scale.y;

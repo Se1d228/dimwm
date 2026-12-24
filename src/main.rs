@@ -269,16 +269,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.handle().insert_source(
         Generic::new(socket, Interest::READ, TriggerMode::Level),
         |_, socket, state| {
-            while let Some(stream) = socket.accept().unwrap() {
-                state
-                    .display_handle
-                    .insert_client(
-                        stream,
-                        Arc::new(ClientState {
-                            compositor_state: CompositorClientState::default(),
-                        }),
-                    )
-                    .unwrap();
+            loop {
+                let stream = match socket.accept() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(?e, "socket accept failed");
+                        break;
+                    }
+                };
+                if let Err(e) = state.display_handle.insert_client(
+                    stream,
+                    Arc::new(ClientState {
+                        compositor_state: CompositorClientState::default(),
+                    }),
+                ) {
+                    tracing::warn!(?e, "failed to insert wayland client");
+                }
             }
             Ok(PostAction::Continue)
         },
@@ -404,7 +411,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let filename = rec.stop();
                     saved_toast = Some((filename, Instant::now()));
                 } else {
-                    match ScreenRecorder::start(win_size.w, win_size.h) {
+                    let capture_fps = state.effective_fps().min(60);
+                    match ScreenRecorder::start(win_size.w, win_size.h, capture_fps) {
                         Ok(rec) => {
                             saved_toast = None;
                             recorder = Some(rec);
@@ -548,42 +556,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if state.screenshot_requested && offscreen_tex.is_some() {
-                state.screenshot_requested = false;
-                let tex_id = offscreen_tex.as_ref().unwrap().1.tex_id();
-                if let Some(rgba) = read_fbo_rgba(
-                    state.backend.renderer(),
-                    &pipeline,
-                    tex_id,
-                    win_size.w,
-                    win_size.h,
-                    !is_tty,
-                ) {
-                    save_screenshot_and_copy(
-                        rgba,
-                        win_size.w as u32,
-                        win_size.h as u32,
-                        &state.socket_name,
-                    );
-                }
-            }
-
-            if let Some(ref mut rec) = recorder {
-                if !rec.paused
-                    && offscreen_tex.is_some()
-                    && rec.last_frame_time.elapsed() >= Duration::from_nanos(16_666_667)
-                {
-                    rec.last_frame_time = Instant::now();
-                    let tex_id = offscreen_tex.as_ref().unwrap().1.tex_id();
+            if state.screenshot_requested {
+                if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
+                    state.screenshot_requested = false;
                     if let Some(rgba) = read_fbo_rgba(
                         state.backend.renderer(),
                         &pipeline,
                         tex_id,
-                        rec.width,
-                        rec.height,
+                        win_size.w,
+                        win_size.h,
                         !is_tty,
                     ) {
-                        rec.push_frame(rgba);
+                        save_screenshot_and_copy(
+                            rgba,
+                            win_size.w as u32,
+                            win_size.h as u32,
+                            &state.socket_name,
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref mut rec) = recorder {
+                if !rec.paused && rec.last_frame_time.elapsed() >= rec.frame_interval {
+                    if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
+                        rec.last_frame_time = Instant::now();
+                        if let Some(rgba) = read_fbo_rgba(
+                            state.backend.renderer(),
+                            &pipeline,
+                            tex_id,
+                            rec.width,
+                            rec.height,
+                            !is_tty,
+                        ) {
+                            rec.push_frame(rgba);
+                        }
                     }
                 }
             }

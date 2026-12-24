@@ -5,6 +5,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc::{self, SyncSender},
     thread::{self, JoinHandle},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +36,28 @@ use crate::scene::{
 const HUD_W: i32 = 416;
 const HUD_H: i32 = 72;
 
+static LAST_OUTPUT_STAMP: AtomicU64 = AtomicU64::new(0);
+
+fn next_output_stamp() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut prev = LAST_OUTPUT_STAMP.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev.saturating_add(1));
+        match LAST_OUTPUT_STAMP.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 pub(crate) struct ScreenRecorder {
     tx: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
@@ -45,25 +68,27 @@ pub(crate) struct ScreenRecorder {
     recorded_duration: Duration,
     last_tick: Instant,
     pub last_frame_time: Instant,
+    pub frame_interval: Duration,
 }
 
 impl ScreenRecorder {
-    pub fn start(w: i32, h: i32) -> Result<Self, String> {
+    pub fn start(w: i32, h: i32, fps: u32) -> Result<Self, String> {
         let even_w = w & !1;
         let even_h = h & !1;
         if even_w <= 0 || even_h <= 0 {
             return Err("invalid output resolution".into());
         }
+        let capture_fps = fps.clamp(1, 60);
+        let frame_interval = Duration::from_secs_f64(1.0 / capture_fps as f64);
 
         let vid_dir = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
             .map(|home| PathBuf::from(home).join("Videos"))
-            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let _ = fs::create_dir_all(&vid_dir);
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = next_output_stamp();
         let filename = format!("dimwm_{ts}.mp4");
         let path = vid_dir.join(&filename);
 
@@ -71,6 +96,8 @@ impl ScreenRecorder {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
 
+        let size_arg = format!("{even_w}x{even_h}");
+        let fps_arg = capture_fps.to_string();
         let mut child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -79,9 +106,9 @@ impl ScreenRecorder {
                 "-pix_fmt",
                 "rgba",
                 "-s:v",
-                &format!("{even_w}x{even_h}"),
+                &size_arg,
                 "-r",
-                "60",
+                &fps_arg,
                 "-i",
                 "-",
                 "-c:v",
@@ -106,10 +133,14 @@ impl ScreenRecorder {
             return Err(format!("ffmpeg exited on startup ({status}):\n{err_log}"));
         }
 
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "failed to open ffmpeg stdin".to_string())?;
+        let mut stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("failed to open ffmpeg stdin".to_string());
+            }
+        };
 
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let saved_path = path.clone();
@@ -148,7 +179,8 @@ impl ScreenRecorder {
             paused: false,
             recorded_duration: Duration::ZERO,
             last_tick: now,
-            last_frame_time: now - Duration::from_millis(20),
+            last_frame_time: now.checked_sub(frame_interval).unwrap_or(now),
+            frame_interval,
         })
     }
 
@@ -185,9 +217,7 @@ impl ScreenRecorder {
         }
         self.tx.take();
         if let Some(handle) = self.worker.take() {
-            thread::spawn(move || {
-                let _ = handle.join();
-            });
+            let _ = handle.join();
         }
         self.filename.clone()
     }
@@ -596,11 +626,21 @@ impl Gl3dPipeline {
     }
 
     pub unsafe fn reload_bg_shader(&mut self, gl: &glow::Context, src: Option<&str>) {
-        if let Some(old) = self.bg_shader.take() {
-            gl.delete_program(old.program);
-        }
-        if let Some(code) = src {
-            self.bg_shader = Self::compile_bg_shader(gl, code);
+        match src {
+            Some(code) => {
+                if let Some(new_shader) = Self::compile_bg_shader(gl, code) {
+                    if let Some(old) = self.bg_shader.replace(new_shader) {
+                        gl.delete_program(old.program);
+                    }
+                } else {
+                    eprintln!("[dimwm] keeping previous background shader after compile error");
+                }
+            }
+            None => {
+                if let Some(old) = self.bg_shader.take() {
+                    gl.delete_program(old.program);
+                }
+            }
         }
     }
 
@@ -957,11 +997,41 @@ fn render_surface_to_tex2d(
     let buf_size: Size<i32, BufferCoord> = (tex_w, tex_h).into();
 
     if cache.as_ref().map(|(s, _)| *s) != Some(buf_size) {
-        let tex = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+        let tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+        if let Some(nz_id) = std::num::NonZeroU32::new(tex.tex_id()) {
+            if let Err(err) = renderer.with_context(|gl| unsafe {
+                gl.active_texture(glow::TEXTURE0);
+                let native_tex = glow::NativeTexture(nz_id);
+                gl.bind_texture(glow::TEXTURE_2D, Some(native_tex));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }) {
+                tracing::warn!(?err, "failed to configure surface cache texture params");
+            }
+        }
         *cache = Some((buf_size, tex));
     }
 
-    let (_, ref mut tex) = cache.as_mut().unwrap();
+    let Some((_, ref mut tex)) = cache.as_mut() else { return Ok(None); };
     let phys_size: Size<i32, Physical> = (tex_w, tex_h).into();
     let damage = Rectangle::from_size(phys_size);
 
@@ -984,7 +1054,7 @@ fn render_surface_to_tex2d(
 
 struct DrawCall {
     sort_depth: f32,
-    tex_id: Option<u32>,
+    tex_id: Option<std::num::NonZeroU32>,
     mvp: Mat4,
     alpha: f32,
     focus: f32,
@@ -1003,13 +1073,12 @@ pub(crate) fn read_fbo_rgba(
     if w <= 0 || h <= 0 {
         return None;
     }
+    let native_target = glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id)?);
     let row_bytes = (w * 4) as usize;
     let mut raw = vec![0u8; row_bytes * h as usize];
 
     let res = renderer.with_context(|gl| unsafe {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
-        let native_target =
-            glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id).unwrap());
         gl.framebuffer_texture_2d(
             glow::FRAMEBUFFER,
             glow::COLOR_ATTACHMENT0,
@@ -1056,10 +1125,7 @@ pub(crate) fn save_screenshot_and_copy(rgba: Vec<u8>, w: u32, h: u32, socket_nam
             .unwrap_or_else(|_| PathBuf::from("/tmp"));
         let _ = fs::create_dir_all(&pic_dir);
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = next_output_stamp();
         let path = pic_dir.join(format!("dimwm_{ts}.png"));
 
         if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
@@ -1128,7 +1194,7 @@ pub(crate) fn render_3d_offscreen(
         let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
         draw_calls.push(DrawCall {
             sort_depth: (world_pos - cam_pos).length(),
-            tex_id,
+            tex_id: tex_id.and_then(std::num::NonZeroU32::new),
             mvp: vp * model,
             alpha: win.alpha(),
             focus: win.focus_anim,
@@ -1163,14 +1229,17 @@ pub(crate) fn render_3d_offscreen(
             p_idx,
             popups,
             windows,
+            layers,
             focused_idx,
             cam_pos,
+            cam_yaw,
+            cam_pitch,
             cam_dist,
             elapsed_secs,
         ) {
             draw_calls.push(DrawCall {
                 sort_depth: depth,
-                tex_id: Some(tex_id),
+                tex_id: std::num::NonZeroU32::new(tex_id),
                 mvp: vp * model,
                 alpha: popups[p_idx].spawn_t.clamp(0.0, 1.0),
                 focus: 1.0,
@@ -1201,7 +1270,7 @@ pub(crate) fn render_3d_offscreen(
             let model = layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i);
             draw_calls.push(DrawCall {
                 sort_depth: 1.5,
-                tex_id: Some(id),
+                tex_id: std::num::NonZeroU32::new(id),
                 mvp: vp * model,
                 alpha: layer.spawn_t.clamp(0.0, 1.0),
                 focus: 1.0,
@@ -1222,7 +1291,7 @@ pub(crate) fn render_3d_offscreen(
         let tex = renderer.create_buffer(Fourcc::Abgr8888, bg_buf_size)?;
         pipeline.bg_cache = Some((bg_buf_size, tex));
     }
-    let bg_tex_id = pipeline.bg_cache.as_ref().unwrap().1.tex_id();
+    let Some(bg_tex_id) = pipeline.bg_cache.as_ref().map(|(_, t)| t.tex_id()) else { return Ok(()); };
 
     let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
     let flip_v = if is_tty { 1.0_f32 } else { 0.0_f32 };
@@ -1241,7 +1310,7 @@ pub(crate) fn render_3d_offscreen(
         Vec3::new(ndc_x, ndc_y, 0.0),
     );
 
-    let target_tex_id = offscreen_tex.as_ref().unwrap().1.tex_id();
+    let Some(target_tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) else { return Ok(()); };
 
     renderer.with_context(|gl| unsafe {
         gl.disable(glow::SCISSOR_TEST);
@@ -1249,8 +1318,8 @@ pub(crate) fn render_3d_offscreen(
         gl.disable(glow::DEPTH_TEST);
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
-        let native_target =
-            glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id).unwrap());
+        let Some(nz_target) = std::num::NonZeroU32::new(target_tex_id) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };
+        let native_target = glow::NativeTexture(nz_target);
         gl.framebuffer_texture_2d(
             glow::FRAMEBUFFER,
             glow::COLOR_ATTACHMENT0,
@@ -1261,7 +1330,8 @@ pub(crate) fn render_3d_offscreen(
 
         if let Some(ref bg) = pipeline.bg_shader {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.bg_fbo));
-            let native_bg = glow::NativeTexture(std::num::NonZeroU32::new(bg_tex_id).unwrap());
+            let Some(nz_bg) = std::num::NonZeroU32::new(bg_tex_id) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };
+            let native_bg = glow::NativeTexture(nz_bg);
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -1354,19 +1424,9 @@ pub(crate) fn render_3d_offscreen(
                 gl.uniform_1_f32(Some(loc), dc.aspect);
             }
 
-            if let Some(id) = dc.tex_id {
-                let native_tex = glow::NativeTexture(std::num::NonZeroU32::new(id).unwrap());
+            if let Some(nz_id) = dc.tex_id {
+                let native_tex = glow::NativeTexture(nz_id);
                 gl.bind_texture(glow::TEXTURE_2D, Some(native_tex));
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
-                );
                 if let Some(ref loc) = pipeline.u_mode {
                     gl.uniform_1_i32(Some(loc), 1);
                 }
@@ -1391,9 +1451,11 @@ pub(crate) fn render_3d_offscreen(
         gl.use_program(None);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         for _ in 0..8 {
-            if gl.get_error() == glow::NO_ERROR {
+            let err = gl.get_error();
+            if err == glow::NO_ERROR {
                 break;
             }
+            tracing::warn!(%err, "OpenGL error after 3D offscreen pass");
         }
     })?;
 
