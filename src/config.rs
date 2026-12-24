@@ -72,29 +72,55 @@ pub(crate) enum MouseAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ModMask {
+    /// Logical `Mod`/`Main` flag. Resolved to a physical modifier once the
+    /// configuration's `mod` setting is known.
     pub main: bool,
+    /// Physical Super/Logo/Win key.
+    pub logo: bool,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
 }
 
 impl ModMask {
-    pub fn from_modifiers(m: &ModifiersState, main_mod: MainMod) -> Self {
-        let main = match main_mod {
-            MainMod::Super => m.logo,
-            MainMod::Alt => m.alt,
-            MainMod::Ctrl => m.ctrl,
-        };
+    pub fn from_modifiers(m: &ModifiersState) -> Self {
         Self {
-            main,
+            main: false,
+            logo: m.logo,
             shift: m.shift,
             ctrl: m.ctrl,
             alt: m.alt,
         }
     }
 
+    pub fn resolve(self, main_mod: MainMod) -> Self {
+        let Self {
+            main,
+            logo,
+            shift,
+            ctrl,
+            alt,
+        } = self;
+        let (logo, ctrl, alt) = if main {
+            match main_mod {
+                MainMod::Super => (true, ctrl, alt),
+                MainMod::Ctrl => (logo, true, alt),
+                MainMod::Alt => (logo, ctrl, true),
+            }
+        } else {
+            (logo, ctrl, alt)
+        };
+        Self {
+            main: false,
+            logo,
+            shift,
+            ctrl,
+            alt,
+        }
+    }
+
     pub fn has_any(self) -> bool {
-        self.main || self.shift || self.ctrl || self.alt
+        self.main || self.logo || self.shift || self.ctrl || self.alt
     }
 }
 
@@ -114,6 +140,7 @@ pub(crate) struct MouseBind {
     pub action: MouseAction,
 }
 
+#[derive(Clone)]
 pub(crate) struct Config {
     pub main_mod: MainMod,
     pub fps: u32,
@@ -130,19 +157,11 @@ pub(crate) struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            main_mod: MainMod::Super,
-            fps: 180,
-            window_size: (1150, 780),
-            spawn_dist: 2.12,
-            mouse_sens: 0.0025,
-            xkb_layout: "us,ru".to_string(),
-            xkb_options: "grp:alt_shift_toggle".to_string(),
-            bg_color: [0.06, 0.06, 0.09],
-            bg_shader_source: Some(default_shader_code()),
-            binds: default_binds(),
-            mouse_binds: default_mouse_binds(),
-        }
+        let mut cfg = Config::default_config_base();
+        cfg.binds = default_binds();
+        cfg.mouse_binds = default_mouse_binds();
+        resolve_binds(&mut cfg.binds, &mut cfg.mouse_binds, cfg.main_mod);
+        cfg
     }
 }
 
@@ -230,7 +249,7 @@ void main() {
     .to_string()
 }
 
-fn default_config_text() -> String {
+fn default_config_text(shader_path: &std::path::Path) -> String {
     r##"# dimwm configuration
 # Reload live with Mod + Shift + R without restarting the session.
 
@@ -245,7 +264,7 @@ xkb_layout = "us,ru"
 xkb_options = "grp:alt_shift_toggle"
 
 # Custom GLSL fragment shader for the 3D background (path or "none")
-bg_shader = "~/.config/dimwm/bg.glsl"
+bg_shader = "__DIMWM_BG_SHADER__"
 
 # Solid fallback background color when bg_shader = "none"
 bg_color = "#101018"
@@ -297,7 +316,7 @@ bind = Mod, 0, reset_view
 bind = Mod + Shift, R, reload_config
 bind = Mod + Shift, E, exit
 "##
-    .to_string()
+    .replace("__DIMWM_BG_SHADER__", &shader_path.to_string_lossy())
 }
 
 fn default_binds() -> Vec<Keybind> {
@@ -352,7 +371,9 @@ fn default_mouse_binds() -> Vec<MouseBind> {
 fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
         }
     }
     PathBuf::from(path)
@@ -360,16 +381,408 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 fn config_dir() -> PathBuf {
     std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             std::env::var("HOME")
+                .ok()
+                .filter(|h| !h.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
-                .unwrap_or_else(|_| PathBuf::from("/tmp"))
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
         })
         .join("dimwm")
 }
 
+fn strip_comment(raw: &str) -> &str {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, b) in raw.bytes().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == b'"' && b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'#' {
+            return &raw[..i];
+        }
+    }
+    raw
+}
+
+fn unquote(s: &str) -> &str {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return t[1..t.len() - 1].trim();
+        }
+    }
+    t
+}
+
+fn root_has_key(content: &str, wanted: &str) -> bool {
+    let mut in_table = false;
+    for raw in content.lines() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once('=') {
+            if k.trim() == wanted {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_table(content: &str, wanted: &str) -> bool {
+    content.lines().any(|line| {
+        let t = strip_comment(line).trim();
+        t.starts_with("[[")
+            && t.ends_with("]]")
+            && t[2..t.len() - 2].trim().eq_ignore_ascii_case(wanted)
+    })
+}
+
+fn insert_root_additions(existing: &str, additions: &str) -> String {
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in existing.lines() {
+        if !inserted && line.trim_start().starts_with('[') {
+            out.push_str(additions.trim_end());
+            out.push_str("\n\n");
+            inserted = true;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !inserted {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(additions.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn migrate_old_config(path: &std::path::Path, existing: &str) {
+    let mut additions = Vec::new();
+    if !root_has_key(existing, "spawn_dist") && !root_has_key(existing, "window_dist") {
+        additions.push("spawn_dist = 2.12".to_string());
+    }
+    if !root_has_key(existing, "mouse_bind") && !has_table(existing, "mouse_bind") {
+        additions.push(
+            "# 3D mouse bindings\n\
+             mouse_bind = Mod, none, camera_look\n\
+             mouse_bind = Mod, lmb, move_freehand\n\
+             mouse_bind = Mod, rmb, move_orbit\n\
+             mouse_bind = Mod, mmb, rotate_free\n\
+             mouse_bind = Mod, side1, rotate_y\n\
+             mouse_bind = Mod, side2, rotate_x\n\
+             mouse_bind = Mod + Z, none, rotate_y\n\
+             mouse_bind = Mod + X, none, rotate_x\n\
+             mouse_bind = Mod + C, none, rotate_z"
+                .to_string(),
+        );
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let updated = insert_root_additions(existing, &additions.join("\n"));
+    let _ = fs::write(path, updated);
+}
+
+#[derive(Default)]
+struct BindDraft {
+    mods: Option<String>,
+    key: Option<String>,
+    action: Option<String>,
+    cmd: Option<String>,
+}
+
+#[derive(Default)]
+struct MouseBindDraft {
+    mods: Option<String>,
+    button: Option<String>,
+    action: Option<String>,
+    key: Option<String>,
+}
+
+enum TableDraft {
+    Bind(BindDraft),
+    MouseBind(MouseBindDraft),
+}
+
+fn bind_from_draft(draft: BindDraft) -> Option<Keybind> {
+    let mods = draft.mods.unwrap_or_default();
+    let key = draft.key?;
+    let action_name = draft.action?;
+    let action = if action_name.trim().eq_ignore_ascii_case("exec") {
+        let cmd = draft.cmd?.trim().to_string();
+        if cmd.is_empty() {
+            return None;
+        }
+        Action::Exec(cmd)
+    } else {
+        parse_action(action_name.trim())?
+    };
+    make_keybind(&mods, &key, action)
+}
+
+fn mouse_bind_from_draft(draft: MouseBindDraft) -> Option<MouseBind> {
+    let mut mods = draft.mods.unwrap_or_default();
+    if let Some(key) = draft.key {
+        let key = key.trim();
+        if !key.is_empty() {
+            if !mods.trim().is_empty() {
+                mods.push('+');
+            }
+            mods.push_str(key);
+        }
+    }
+    let button = draft.button.unwrap_or_else(|| "none".to_string());
+    let action = draft.action?;
+    parse_mouse_bind_parts(&mods, &button, &action)
+}
+
+fn flush_table_draft(
+    draft: &mut Option<TableDraft>,
+    parsed_binds: &mut Vec<Keybind>,
+    parsed_mouse_binds: &mut Vec<MouseBind>,
+) {
+    match draft.take() {
+        Some(TableDraft::Bind(d)) => {
+            if let Some(bind) = bind_from_draft(d) {
+                parsed_binds.push(bind);
+            }
+        }
+        Some(TableDraft::MouseBind(d)) => {
+            if let Some(bind) = mouse_bind_from_draft(d) {
+                parsed_mouse_binds.push(bind);
+            }
+        }
+        None => {}
+    }
+}
+
+fn resolve_binds(binds: &mut [Keybind], mouse_binds: &mut [MouseBind], main_mod: MainMod) {
+    for bind in binds {
+        bind.mods = bind.mods.resolve(main_mod);
+    }
+    for bind in mouse_binds {
+        bind.mods = bind.mods.resolve(main_mod);
+    }
+}
+
+fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
+    let mut cfg = Config::default_config_base();
+    let mut parsed_binds = Vec::new();
+    let mut parsed_mouse_binds = Vec::new();
+    let mut binds_specified = false;
+    let mut mouse_binds_specified = false;
+    let mut custom_shader_path: Option<String> = None;
+    let mut draft: Option<TableDraft> = None;
+
+    for raw_line in content.lines() {
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("[[") && line.ends_with("]]") && line.len() >= 4 {
+            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+            let table_name = line[2..line.len() - 2].trim();
+            if table_name.eq_ignore_ascii_case("bind") {
+                binds_specified = true;
+                draft = Some(TableDraft::Bind(BindDraft::default()));
+            } else if table_name.eq_ignore_ascii_case("mouse_bind") {
+                mouse_binds_specified = true;
+                draft = Some(TableDraft::MouseBind(MouseBindDraft::default()));
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+            continue;
+        }
+
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let unquoted = unquote(val);
+
+        if let Some(table) = draft.as_mut() {
+            match table {
+                TableDraft::Bind(d) => match key {
+                    "mods" | "mod" => d.mods = Some(unquoted.to_string()),
+                    "key" | "keysym" => d.key = Some(unquoted.to_string()),
+                    "action" => d.action = Some(unquoted.to_string()),
+                    "cmd" | "command" => d.cmd = Some(unquoted.to_string()),
+                    _ => {}
+                },
+                TableDraft::MouseBind(d) => match key {
+                    "mods" | "mod" => d.mods = Some(unquoted.to_string()),
+                    "button" | "mouse_button" => d.button = Some(unquoted.to_string()),
+                    "action" => d.action = Some(unquoted.to_string()),
+                    "key" | "extra_key" => d.key = Some(unquoted.to_string()),
+                    _ => {}
+                },
+            }
+            continue;
+        }
+
+        match key {
+            "mod" | "main_mod" | "mod_key" => match unquoted.to_ascii_uppercase().as_str() {
+                "ALT" | "MOD1" => cfg.main_mod = MainMod::Alt,
+                "CTRL" | "CONTROL" => cfg.main_mod = MainMod::Ctrl,
+                _ => cfg.main_mod = MainMod::Super,
+            },
+            "fps" => {
+                if let Ok(n) = unquoted.parse::<u32>() {
+                    cfg.fps = if n == 0 { 0 } else { n.clamp(30, 500) };
+                }
+            }
+            "window_size" => {
+                if let Some((w, h)) = parse_int_pair(unquoted) {
+                    cfg.window_size = (w.clamp(320, 3840), h.clamp(240, 2160));
+                }
+            }
+            "window_width" => {
+                if let Ok(n) = unquoted.parse::<i32>() {
+                    cfg.window_size.0 = n.clamp(320, 3840);
+                }
+            }
+            "window_height" => {
+                if let Ok(n) = unquoted.parse::<i32>() {
+                    cfg.window_size.1 = n.clamp(240, 2160);
+                }
+            }
+            "spawn_dist" | "window_dist" => {
+                if let Ok(n) = unquoted.parse::<f32>() {
+                    if n.is_finite() {
+                        cfg.spawn_dist = n.clamp(0.6, 15.0);
+                    }
+                }
+            }
+            "mouse_sens" => {
+                if let Ok(n) = unquoted.parse::<f32>() {
+                    if n.is_finite() {
+                        cfg.mouse_sens = n.clamp(0.0002, 0.05);
+                    }
+                }
+            }
+            "xkb_layout" => {
+                cfg.xkb_layout = unquoted.to_string();
+            }
+            "xkb_options" => {
+                cfg.xkb_options = unquoted.to_string();
+            }
+            "bg_color" => {
+                if let Some(rgb) = parse_color(unquoted) {
+                    cfg.bg_color = rgb;
+                }
+            }
+            "bg_shader" => {
+                custom_shader_path = Some(unquoted.to_string());
+            }
+            "bind" => {
+                binds_specified = true;
+                let parsed = parse_bind_line(val).or_else(|| {
+                    let u = unquote(val);
+                    if u != val { parse_bind_line(u) } else { None }
+                });
+                if let Some(bind) = parsed {
+                    parsed_binds.push(bind);
+                }
+            }
+            "mouse_bind" => {
+                mouse_binds_specified = true;
+                let parsed = parse_mouse_bind_line(val).or_else(|| {
+                    let u = unquote(val);
+                    if u != val { parse_mouse_bind_line(u) } else { None }
+                });
+                if let Some(bind) = parsed {
+                    parsed_mouse_binds.push(bind);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+
+    if binds_specified {
+        cfg.binds = parsed_binds;
+    } else {
+        cfg.binds = default_binds();
+    }
+    if mouse_binds_specified {
+        cfg.mouse_binds = parsed_mouse_binds;
+    } else {
+        cfg.mouse_binds = default_mouse_binds();
+    }
+    resolve_binds(&mut cfg.binds, &mut cfg.mouse_binds, cfg.main_mod);
+
+    if let Some(sh) = custom_shader_path {
+        if sh.eq_ignore_ascii_case("none") || sh.is_empty() {
+            cfg.bg_shader_source = None;
+        } else {
+            let p = expand_tilde(&sh);
+            let p = if p.is_relative() {
+                config_dir.join(p)
+            } else {
+                p
+            };
+            match fs::read_to_string(&p) {
+                Ok(src) => cfg.bg_shader_source = Some(src),
+                Err(err) => {
+                    eprintln!(
+                        "[dimwm] failed to read bg_shader {}: {err}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+
+    cfg
+}
+
 impl Config {
+    fn default_config_base() -> Self {
+        Self {
+            main_mod: MainMod::Super,
+            fps: 180,
+            window_size: (1150, 780),
+            spawn_dist: 2.12,
+            mouse_sens: 0.0025,
+            xkb_layout: "us,ru".to_string(),
+            xkb_options: "grp:alt_shift_toggle".to_string(),
+            bg_color: [0.06, 0.06, 0.09],
+            bg_shader_source: Some(default_shader_code()),
+            binds: Vec::new(),
+            mouse_binds: Vec::new(),
+        }
+    }
+
     pub fn main_mod_label(&self) -> &'static str {
         match self.main_mod {
             MainMod::Super => "Super",
@@ -391,14 +804,14 @@ impl Config {
         let mut stop_lbl = format!("{}+R", self.main_mod_label());
         for b in &self.binds {
             let mut parts = Vec::new();
-            if b.mods.main {
-                parts.push(self.main_mod_label());
-            }
-            if b.mods.ctrl && self.main_mod != MainMod::Ctrl {
+            if b.mods.ctrl {
                 parts.push("Ctrl");
             }
-            if b.mods.alt && self.main_mod != MainMod::Alt {
+            if b.mods.alt {
                 parts.push("Alt");
+            }
+            if b.mods.logo {
+                parts.push("Super");
             }
             if b.mods.shift {
                 parts.push("Shift");
@@ -414,175 +827,43 @@ impl Config {
         (pause_lbl, stop_lbl)
     }
 
-    pub fn load_or_create() -> Self {
+    fn load_internal(create: bool) -> Option<Self> {
         let dir = config_dir();
-        let _ = fs::create_dir_all(&dir);
         let cfg_path = dir.join("config.toml");
         let shader_path = dir.join("bg.glsl");
 
-        if !shader_path.exists() {
-            let _ = fs::write(&shader_path, default_shader_code());
-        }
-        if !cfg_path.exists() {
-            let _ = fs::write(&cfg_path, default_config_text());
-        } else if let Ok(existing) = fs::read_to_string(&cfg_path) {
-            let mut additions = String::new();
-            if !existing.contains("spawn_dist") {
-                additions.push_str("\nspawn_dist = 2.12");
+        if create {
+            let _ = fs::create_dir_all(&dir);
+            if !shader_path.exists() {
+                let _ = fs::write(&shader_path, default_shader_code());
             }
-            if !existing.contains("mouse_bind") {
-                additions.push_str(
-                    "\n\n# 3D mouse bindings\n\
-                     mouse_bind = Mod, none, camera_look\n\
-                     mouse_bind = Mod, lmb, move_freehand\n\
-                     mouse_bind = Mod, rmb, move_orbit\n\
-                     mouse_bind = Mod, mmb, rotate_free\n\
-                     mouse_bind = Mod, side1, rotate_y\n\
-                     mouse_bind = Mod, side2, rotate_x\n\
-                     mouse_bind = Mod + Z, none, rotate_y\n\
-                     mouse_bind = Mod + X, none, rotate_x\n\
-                     mouse_bind = Mod + C, none, rotate_z",
-                );
-            }
-            if !additions.is_empty() {
-                let updated = format!("{}{}\n", existing.trim_end(), additions);
-                let _ = fs::write(&cfg_path, updated);
+            if !cfg_path.exists() {
+                let _ = fs::write(&cfg_path, default_config_text(&shader_path));
+            } else if let Ok(existing) = fs::read_to_string(&cfg_path) {
+                migrate_old_config(&cfg_path, &existing);
             }
         }
 
-        let mut cfg = Self::default();
-        let Ok(content) = fs::read_to_string(&cfg_path) else {
-            return cfg;
-        };
+        let content = fs::read_to_string(&cfg_path).ok()?;
+        Some(parse_config(&content, &dir))
+    }
 
-        let mut parsed_binds = Vec::new();
-        let mut parsed_mouse_binds = Vec::new();
-        let mut custom_shader_path: Option<String> = None;
+    pub fn load_or_create() -> Self {
+        Self::load_internal(true).unwrap_or_default()
+    }
 
-        for raw_line in content.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-            let unquoted = val.trim_matches('"').trim_matches('\'');
-
-            match key {
-                "mod" | "main_mod" | "mod_key" => match unquoted.to_ascii_uppercase().as_str() {
-                    "ALT" | "MOD1" => cfg.main_mod = MainMod::Alt,
-                    "CTRL" | "CONTROL" => cfg.main_mod = MainMod::Ctrl,
-                    _ => cfg.main_mod = MainMod::Super,
-                },
-                "fps" => {
-                    if let Ok(n) = unquoted.parse::<u32>() {
-                        cfg.fps = n;
-                    }
-                }
-                "window_size" => {
-                    if let Some((w, h)) = parse_int_pair(unquoted) {
-                        cfg.window_size = (w.clamp(320, 3840), h.clamp(240, 2160));
-                    }
-                }
-                "window_width" => {
-                    if let Ok(n) = unquoted.parse::<i32>() {
-                        cfg.window_size.0 = n.clamp(320, 3840);
-                    }
-                }
-                "window_height" => {
-                    if let Ok(n) = unquoted.parse::<i32>() {
-                        cfg.window_size.1 = n.clamp(240, 2160);
-                    }
-                }
-                "spawn_dist" | "window_dist" => {
-                    if let Ok(n) = unquoted.parse::<f32>() {
-                        cfg.spawn_dist = n.clamp(0.6, 15.0);
-                    }
-                }
-                "mouse_sens" => {
-                    if let Ok(n) = unquoted.parse::<f32>() {
-                        cfg.mouse_sens = n.clamp(0.0002, 0.05);
-                    }
-                }
-                "xkb_layout" => {
-                    cfg.xkb_layout = unquoted.to_string();
-                }
-                "xkb_options" => {
-                    cfg.xkb_options = unquoted.to_string();
-                }
-                "bg_color" => {
-                    if let Some(rgb) = parse_color(unquoted) {
-                        cfg.bg_color = rgb;
-                    }
-                }
-                "bg_shader" => {
-                    custom_shader_path = Some(unquoted.to_string());
-                }
-                "bind" => {
-                    if let Some(bind) = parse_bind_line(val) {
-                        parsed_binds.push(bind);
-                    }
-                }
-                "mouse_bind" => {
-                    if let Some(mbind) = parse_mouse_bind_line(val) {
-                        parsed_mouse_binds.push(mbind);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if parsed_binds.len() >= 5 {
-            for def in default_binds() {
-                let already_bound = parsed_binds
-                    .iter()
-                    .any(|b| b.mods == def.mods && b.keysym == def.keysym);
-                let action_exists = parsed_binds.iter().any(|b| b.action == def.action);
-                if !already_bound && !action_exists {
-                    parsed_binds.push(def);
-                }
-            }
-            cfg.binds = parsed_binds;
-        } else if !parsed_binds.is_empty() {
-            let mut merged = default_binds();
-            for custom in parsed_binds {
-                if let Some(slot) = merged
-                    .iter_mut()
-                    .find(|b| b.mods == custom.mods && b.keysym == custom.keysym)
-                {
-                    *slot = custom;
-                } else {
-                    merged.push(custom);
-                }
-            }
-            cfg.binds = merged;
-        }
-
-        if !parsed_mouse_binds.is_empty() {
-            cfg.mouse_binds = parsed_mouse_binds;
-        }
-
-        if let Some(sh) = custom_shader_path {
-            if sh.eq_ignore_ascii_case("none") || sh.is_empty() {
-                cfg.bg_shader_source = None;
-            } else {
-                let p = expand_tilde(&sh);
-                if let Ok(src) = fs::read_to_string(p) {
-                    cfg.bg_shader_source = Some(src);
-                }
-            }
-        }
-
-        cfg
+    pub fn reload() -> Option<Self> {
+        Self::load_internal(false)
     }
 }
 
 fn parse_int_pair(s: &str) -> Option<(i32, i32)> {
-    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = s.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
     let (a, b) = inner.split_once(',')?;
+    if b.contains(',') {
+        return None;
+    }
     let w = a.trim().parse::<i32>().ok()?;
     let h = b.trim().parse::<i32>().ok()?;
     Some((w, h))
@@ -591,7 +872,7 @@ fn parse_int_pair(s: &str) -> Option<(i32, i32)> {
 fn parse_color(s: &str) -> Option<[f32; 3]> {
     let trimmed = s.trim();
     if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() != 6 {
+        if hex.len() != 6 || !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
@@ -599,13 +880,13 @@ fn parse_color(s: &str) -> Option<[f32; 3]> {
         let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
         return Some([r, g, b]);
     }
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let nums: Vec<f32> = inner
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let nums: Result<Vec<f32>, _> = inner
             .split(',')
-            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .map(|p| p.trim().parse::<f32>())
             .collect();
-        if nums.len() == 3 {
+        let nums = nums.ok()?;
+        if nums.len() == 3 && nums.iter().all(|n| n.is_finite()) {
             return Some([
                 nums[0].clamp(0.0, 1.0),
                 nums[1].clamp(0.0, 1.0),
@@ -619,6 +900,7 @@ fn parse_color(s: &str) -> Option<[f32; 3]> {
 fn parse_mod_tokens(mods_str: &str, allow_extra_key: bool) -> Option<(ModMask, Option<Keysym>)> {
     let mut mods = ModMask {
         main: false,
+        logo: false,
         shift: false,
         ctrl: false,
         alt: false,
@@ -626,12 +908,13 @@ fn parse_mod_tokens(mods_str: &str, allow_extra_key: bool) -> Option<(ModMask, O
     let mut extra_key: Option<Keysym> = None;
 
     for token in mods_str.split(|c: char| c == '+' || c.is_whitespace()) {
-        let t = token.trim();
+        let t = unquote(token);
         if t.is_empty() || t.eq_ignore_ascii_case("NONE") {
             continue;
         }
         match t.to_ascii_uppercase().as_str() {
-            "MOD" | "MAIN" | "SUPER" | "WIN" | "MOD4" => mods.main = true,
+            "MOD" | "MAIN" => mods.main = true,
+            "SUPER" | "WIN" | "LOGO" | "META" | "MOD4" => mods.logo = true,
             "SHIFT" => mods.shift = true,
             "CTRL" | "CONTROL" => mods.ctrl = true,
             "ALT" | "MOD1" => mods.alt = true,
@@ -651,26 +934,30 @@ fn parse_mod_tokens(mods_str: &str, allow_extra_key: bool) -> Option<(ModMask, O
 }
 
 fn parse_mouse_bind_line(val: &str) -> Option<MouseBind> {
-    let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
-    match parts.len() {
-        3 => parse_mouse_bind_parts(parts[0], parts[1], parts[2]),
-        2 => {
-            let combo = parts[0];
-            if let Some((mods_part, btn_part)) = combo.rsplit_once('+') {
-                if parse_mouse_button(btn_part.trim()).is_some() {
-                    return parse_mouse_bind_parts(mods_part, btn_part, parts[1]);
-                }
-            }
-            parse_mouse_bind_parts(combo, "none", parts[1])
-        }
-        _ => None,
+    let mut parts = val.splitn(3, ',');
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    if let Some(third) = parts.next() {
+        return parse_mouse_bind_parts(first, second, third.trim());
     }
+
+    let combo = first;
+    let action = second;
+    if parse_mouse_button(combo).is_some() {
+        return parse_mouse_bind_parts("", combo, action);
+    }
+    if let Some((mods_part, btn_part)) = combo.rsplit_once('+') {
+        if parse_mouse_button(btn_part.trim()).is_some() {
+            return parse_mouse_bind_parts(mods_part, btn_part, action);
+        }
+    }
+    parse_mouse_bind_parts(combo, "none", action)
 }
 
 fn parse_mouse_bind_parts(mods_str: &str, btn_str: &str, act_str: &str) -> Option<MouseBind> {
     let (mods, extra_key) = parse_mod_tokens(mods_str, true)?;
-    let button = parse_mouse_button(btn_str.trim())?;
-    let action = parse_mouse_action(act_str.trim())?;
+    let button = parse_mouse_button(unquote(btn_str))?;
+    let action = parse_mouse_action(unquote(act_str))?;
 
     if !mods.has_any() && extra_key.is_none() && button == MouseButton::None {
         return None;
@@ -690,8 +977,10 @@ fn parse_mouse_button(s: &str) -> Option<MouseButton> {
         "lmb" | "left" | "btn_left" | "mouse1" | "1" => Some(MouseButton::Left),
         "rmb" | "right" | "btn_right" | "mouse2" | "2" => Some(MouseButton::Right),
         "mmb" | "middle" | "btn_middle" | "mouse3" | "3" => Some(MouseButton::Middle),
-        "side1" | "side" | "back" | "btn_side" | "mouse4" | "4" => Some(MouseButton::Side1),
-        "side2" | "extra" | "forward" | "btn_extra" | "mouse5" | "5" => Some(MouseButton::Side2),
+        "side1" | "side" | "btn_side" | "mouse4" | "4" => Some(MouseButton::Side1),
+        "side2" | "extra" | "btn_extra" | "mouse5" | "5" => Some(MouseButton::Side2),
+        "back" => Some(MouseButton::Code(0x116)),
+        "forward" => Some(MouseButton::Code(0x115)),
         other => other.parse::<u32>().ok().map(MouseButton::Code),
     }
 }
@@ -710,32 +999,28 @@ fn parse_mouse_action(s: &str) -> Option<MouseAction> {
 }
 
 fn parse_bind_line(val: &str) -> Option<Keybind> {
-    let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
-    match parts.len() {
-        3 => parse_bind_parts(parts[0], parts[1], parts[2]),
-        4 => {
-            let combined_act = format!("{} {}", parts[2], parts[3]);
-            parse_bind_parts(parts[0], parts[1], &combined_act)
-        }
-        2 => {
-            let combo = parts[0];
-            if let Some((mods_part, key_part)) = combo.rsplit_once('+') {
-                parse_bind_parts(mods_part, key_part, parts[1])
-            } else if let Some((mods_part, key_part)) = combo.rsplit_once(char::is_whitespace) {
-                parse_bind_parts(mods_part, key_part, parts[1])
-            } else {
-                parse_bind_parts("", combo, parts[1])
-            }
-        }
-        _ => None,
+    let mut parts = val.splitn(3, ',');
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    if let Some(third) = parts.next() {
+        return parse_bind_parts(first, second, third.trim());
+    }
+
+    let combo = first;
+    let action = second;
+    if let Some((mods_part, key_part)) = combo.rsplit_once('+') {
+        parse_bind_parts(mods_part, key_part, action)
+    } else if let Some((mods_part, key_part)) = combo.rsplit_once(char::is_whitespace) {
+        parse_bind_parts(mods_part, key_part, action)
+    } else {
+        parse_bind_parts("", combo, action)
     }
 }
 
-fn parse_bind_parts(mods_str: &str, key_str: &str, act_str: &str) -> Option<Keybind> {
+fn make_keybind(mods_str: &str, key_str: &str, action: Action) -> Option<Keybind> {
     let (mods, _) = parse_mod_tokens(mods_str, false)?;
-    let key_clean = key_str.trim().trim_matches('"').trim_matches('\'');
+    let key_clean = unquote(key_str);
     let keysym = parse_keysym(key_clean)?;
-    let action = parse_action(act_str.trim().trim_matches('"').trim_matches('\''))?;
 
     Some(Keybind {
         mods,
@@ -745,11 +1030,26 @@ fn parse_bind_parts(mods_str: &str, key_str: &str, act_str: &str) -> Option<Keyb
     })
 }
 
+fn parse_bind_parts(mods_str: &str, key_str: &str, act_str: &str) -> Option<Keybind> {
+    let action = parse_action(unquote(act_str))?;
+    make_keybind(mods_str, key_str, action)
+}
+
 fn parse_action(s: &str) -> Option<Action> {
-    if let Some(cmd) = s.strip_prefix("exec ") {
-        let trimmed = cmd.trim();
-        if !trimmed.is_empty() {
-            return Some(Action::Exec(trimmed.to_string()));
+    let s = s.trim();
+    if let Some(prefix) = s.get(..4) {
+        if prefix.eq_ignore_ascii_case("exec") {
+            let after = &s[4..];
+            if let Some(first) = after.chars().next() {
+                if first.is_whitespace() || first == ',' {
+                    let cmd = after[first.len_utf8()..]
+                        .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+                        .trim();
+                    if !cmd.is_empty() {
+                        return Some(Action::Exec(cmd.to_string()));
+                    }
+                }
+            }
         }
     }
     match s.to_ascii_lowercase().as_str() {
@@ -815,6 +1115,13 @@ pub(crate) fn normalize_sym(sym: Keysym) -> Keysym {
         0x0438 => Keysym::b,
         0x0442 => Keysym::n,
         0x044C => Keysym::m,
+        0x0445 => Keysym::bracketleft,
+        0x044A => Keysym::bracketright,
+        0x0436 => Keysym::semicolon,
+        0x044D => Keysym::apostrophe,
+        0x0431 => Keysym::comma,
+        0x044E => Keysym::period,
+        0x0451 => Keysym::grave,
         _ => sym,
     }
 }
@@ -830,7 +1137,8 @@ fn parse_keysym(name: &str) -> Option<Keysym> {
         "right" => Keysym::Right,
         "up" => Keysym::Up,
         "down" => Keysym::Down,
-        "equal" | "plus" | "=" => Keysym::equal,
+        "equal" | "=" => Keysym::equal,
+        "plus" | "+" => Keysym::plus,
         "minus" | "-" => Keysym::minus,
         "0" => Keysym::_0,
         "1" => Keysym::_1,
@@ -881,8 +1189,14 @@ fn parse_keysym(name: &str) -> Option<Keysym> {
         "f11" => Keysym::F11,
         "f12" => Keysym::F12,
         _ => {
+            if name.contains('\0') {
+                return None;
+            }
             let raw = keysyms::KEY_NoSymbol;
-            let parsed = smithay::input::keyboard::xkb::keysym_from_name(name, 0);
+            let parsed = smithay::input::keyboard::xkb::keysym_from_name(
+                name,
+                smithay::input::keyboard::xkb::KEYSYM_CASE_INSENSITIVE,
+            );
             if parsed.raw() == raw {
                 return None;
             }

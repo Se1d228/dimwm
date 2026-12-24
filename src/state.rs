@@ -1,4 +1,4 @@
-use std::{collections::HashSet, process::Command, time::Instant};
+use std::{collections::HashSet, process::Command, thread, time::Instant};
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 use smithay::{
@@ -152,9 +152,13 @@ pub(crate) struct State {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     pub data_device_state: DataDeviceState,
+    #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
+    #[allow(dead_code)]
     pub viewporter_state: ViewporterState,
+    #[allow(dead_code)]
     pub single_pixel_buffer_state: SinglePixelBufferState,
+    #[allow(dead_code)]
     pub presentation_state: PresentationState,
     pub xdg_activation_state: XdgActivationState,
     pub seat_state: SeatState<Self>,
@@ -182,9 +186,12 @@ pub(crate) struct State {
     pub ctrl_pressed: bool,
     pub shift_pressed: bool,
     pub alt_pressed: bool,
+    pub logo_pressed: bool,
     pub space_pressed: bool,
     pub held_buttons: HashSet<u32>,
     pub held_keys: HashSet<Keysym>,
+    pub swallowed_buttons: HashSet<u32>,
+    pub swallowed_keys: HashSet<Keysym>,
     pub cursor_pos: (f64, f64),
     pub last_winit_pos: Option<(f64, f64)>,
     pub running: bool,
@@ -297,9 +304,12 @@ impl State {
             ctrl_pressed: false,
             shift_pressed: false,
             alt_pressed: false,
+            logo_pressed: false,
             space_pressed: false,
             held_buttons: HashSet::new(),
             held_keys: HashSet::new(),
+            swallowed_buttons: HashSet::new(),
+            swallowed_keys: HashSet::new(),
             cursor_pos: (init_x, init_y),
             last_winit_pos: None,
             running: true,
@@ -349,7 +359,8 @@ impl State {
 
     fn current_mod_mask(&self) -> ModMask {
         ModMask {
-            main: self.win_pressed,
+            main: false,
+            logo: self.logo_pressed,
             shift: self.shift_pressed,
             ctrl: self.ctrl_pressed,
             alt: self.alt_pressed,
@@ -586,7 +597,7 @@ impl State {
 
     fn resize_focused(&mut self, dw: i32, dh: i32) {
         if let Some(win) = self.windows.get_mut(self.focused_idx) {
-            if win.closing {
+            if win.closing || win.is_fullscreen {
                 return;
             }
             let new_w = (win.logical_size.0 as i32 + dw).clamp(240, 3840);
@@ -610,7 +621,7 @@ impl State {
         let Some(win) = self.windows.get_mut(self.focused_idx) else {
             return;
         };
-        if win.closing {
+        if win.closing || win.is_fullscreen {
             return;
         }
 
@@ -637,7 +648,6 @@ impl State {
                     pos: win.pos,
                     orientation: win.orientation,
                     logical_size: (win.logical_size.0 as i32, win.logical_size.1 as i32),
-                    was_fullscreen: false,
                 });
             }
             win.is_stretched = true;
@@ -688,7 +698,6 @@ impl State {
                     pos: win.pos,
                     orientation: win.orientation,
                     logical_size: (win.logical_size.0 as i32, win.logical_size.1 as i32),
-                    was_fullscreen: true,
                 });
             }
             win.is_fullscreen = true;
@@ -754,13 +763,19 @@ impl State {
 
     pub fn execute_action(&mut self, action: Action) {
         match action {
-            Action::Exec(cmd) => {
-                let _ = Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .env("WAYLAND_DISPLAY", &self.socket_name)
-                    .spawn();
-            }
+            Action::Exec(cmd) => match Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .env("WAYLAND_DISPLAY", &self.socket_name)
+                .spawn()
+            {
+                Ok(mut child) => {
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(err) => eprintln!("[dimwm] failed to execute `{cmd}`: {err}"),
+            },
             Action::Screenshot => {
                 self.screenshot_requested = true;
             }
@@ -797,25 +812,62 @@ impl State {
             Action::StretchScreen => self.toggle_stretch_screen(),
             Action::SnapTile => self.snap_to_nearest_window(),
             Action::ReloadConfig => {
-                self.config = Config::load_or_create();
-                self.shader_dirty = true;
-                if let Some(kbd) = self.seat.get_keyboard() {
-                    let xkb_layout = self.config.xkb_layout.clone();
-                    let xkb_opts = if self.config.xkb_options.trim().is_empty() {
-                        None
-                    } else {
-                        Some(self.config.xkb_options.clone())
-                    };
-                    let _ = kbd.set_xkb_config(
+                let Some(new_config) = Config::reload() else {
+                    eprintln!("[dimwm] could not read config; keeping current configuration");
+                    return;
+                };
+                let old_config = std::mem::replace(&mut self.config, new_config);
+                let new_layout = self.config.xkb_layout.clone();
+                let new_opts = if self.config.xkb_options.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.config.xkb_options.clone())
+                };
+                let xkb_result = if let Some(kbd) = self.seat.get_keyboard() {
+                    kbd.set_xkb_config(
                         self,
                         XkbConfig {
                             rules: "",
                             model: "",
-                            layout: &xkb_layout,
+                            layout: &new_layout,
                             variant: "",
-                            options: xkb_opts,
+                            options: new_opts,
                         },
-                    );
+                    )
+                } else {
+                    Ok(())
+                };
+                match xkb_result {
+                    Ok(()) => {
+                        let shader_changed =
+                            self.config.bg_shader_source != old_config.bg_shader_source;
+                        if shader_changed {
+                            self.shader_dirty = true;
+                        }
+                        self.sync_grab_state();
+                    }
+                    Err(err) => {
+                        eprintln!("[dimwm] invalid keyboard layout/options ({err}); keeping previous configuration");
+                        self.config = old_config;
+                        let old_layout = self.config.xkb_layout.clone();
+                        let old_opts = if self.config.xkb_options.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.config.xkb_options.clone())
+                        };
+                        if let Some(kbd) = self.seat.get_keyboard() {
+                            let _ = kbd.set_xkb_config(
+                                self,
+                                XkbConfig {
+                                    rules: "",
+                                    model: "",
+                                    layout: &old_layout,
+                                    variant: "",
+                                    options: old_opts,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             Action::Exit => {
@@ -887,8 +939,11 @@ impl State {
                 p_idx,
                 &self.popups,
                 &self.windows,
+                &self.layers,
                 self.focused_idx,
                 self.cam_pos,
+                self.cam_yaw,
+                self.cam_pitch,
                 self.cam_dist,
                 elapsed,
             ) else {
@@ -1177,16 +1232,19 @@ impl State {
                         if Self::is_window_mouse_action(act) {
                             self.sync_grab_state();
                         }
+                        self.swallowed_buttons.insert(code);
                         return;
                     }
                     if self.win_pressed {
+                        self.swallowed_buttons.insert(code);
                         return;
                     }
                 } else {
+                    let was_swallowed = self.swallowed_buttons.remove(&code);
                     let had_grab = self.manipulated_win.is_some();
                     self.held_buttons.remove(&code);
                     self.sync_grab_state();
-                    if had_grab || self.win_pressed {
+                    if was_swallowed || had_grab || self.win_pressed {
                         return;
                     }
                 }
@@ -1354,10 +1412,7 @@ impl State {
                             state.ctrl_pressed = modifiers.ctrl;
                             state.shift_pressed = modifiers.shift;
                             state.alt_pressed = modifiers.alt;
-
-                            if !state.win_pressed {
-                                state.held_keys.clear();
-                            }
+                            state.logo_pressed = modifiers.logo;
 
                             let sym = normalize_sym(
                                 keysym
@@ -1365,8 +1420,7 @@ impl State {
                                     .unwrap_or_else(|| keysym.modified_sym()),
                             );
 
-                            let cur_mods =
-                                ModMask::from_modifiers(modifiers, state.config.main_mod);
+                            let cur_mods = ModMask::from_modifiers(modifiers);
 
                             // Intercept keys configured as modifiers inside mouse_bind
                             if key_state == KeyState::Pressed {
@@ -1377,12 +1431,17 @@ impl State {
                                     .any(|mb| mb.mods == cur_mods && mb.extra_key == Some(sym));
                                 if is_mouse_mod_key {
                                     state.held_keys.insert(sym);
+                                    state.swallowed_keys.insert(sym);
                                     state.sync_grab_state();
                                     return FilterResult::Intercept(());
                                 }
-                            } else if state.held_keys.remove(&sym) {
-                                state.sync_grab_state();
-                                return FilterResult::Intercept(());
+                            } else {
+                                let was_swallowed = state.swallowed_keys.remove(&sym);
+                                let was_held = state.held_keys.remove(&sym);
+                                if was_swallowed || was_held {
+                                    state.sync_grab_state();
+                                    return FilterResult::Intercept(());
+                                }
                             }
 
                             state.sync_grab_state();
@@ -1435,7 +1494,10 @@ impl CompositorHandler for State {
         &self,
         client: &'a smithay::reexports::wayland_server::Client,
     ) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        &client
+            .get_data::<ClientState>()
+            .expect("ClientState missing from Wayland client")
+            .compositor_state
     }
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
@@ -1455,7 +1517,7 @@ impl CompositorHandler for State {
                 states
                     .data_map
                     .get::<XdgToplevelSurfaceData>()
-                    .map(|data| data.lock().unwrap().initial_configure_sent)
+                    .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                     .unwrap_or(true)
             });
             if !initial_configure_sent {
@@ -1473,7 +1535,7 @@ impl CompositorHandler for State {
                 states
                     .data_map
                     .get::<LayerSurfaceData>()
-                    .map(|data| data.lock().unwrap().initial_configure_sent)
+                    .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                     .unwrap_or(true)
             });
             if !initial_configure_sent {
@@ -1491,7 +1553,7 @@ impl CompositorHandler for State {
                 states
                     .data_map
                     .get::<XdgPopupSurfaceData>()
-                    .map(|data| data.lock().unwrap().initial_configure_sent)
+                    .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                     .unwrap_or(true)
             });
             if !initial_configure_sent {
@@ -1574,7 +1636,7 @@ impl XdgDecorationHandler for State {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
-                .map(|data| data.lock().unwrap().initial_configure_sent)
+                .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                 .unwrap_or(false)
         });
         if configured {
@@ -1593,7 +1655,7 @@ impl XdgDecorationHandler for State {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
-                .map(|data| data.lock().unwrap().initial_configure_sent)
+                .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                 .unwrap_or(false)
         });
         if configured {
@@ -1608,7 +1670,7 @@ impl XdgDecorationHandler for State {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
-                .map(|data| data.lock().unwrap().initial_configure_sent)
+                .map(|data| data.lock().unwrap_or_else(|e| e.into_inner()).initial_configure_sent)
                 .unwrap_or(false)
         });
         if configured {
