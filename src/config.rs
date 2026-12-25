@@ -13,6 +13,7 @@ pub(crate) enum MainMod {
 pub(crate) enum Action {
     Exec(String),
     Screenshot,
+    RegionScreenshot,
     ToggleRecord,
     PauseRecord,
     CloseWindow,
@@ -151,6 +152,9 @@ pub(crate) struct Config {
     pub xkb_options: String,
     pub bg_color: [f32; 3],
     pub bg_shader_source: Option<String>,
+    /// Render scale of the background shader relative to the output size
+    /// (0.25 = quarter resolution, the historical default).
+    pub bg_shader_scale: f32,
     pub binds: Vec<Keybind>,
     pub mouse_binds: Vec<MouseBind>,
 }
@@ -173,6 +177,15 @@ in vec3 v_ray_dir;
 uniform float u_time;
 uniform vec2 u_resolution;
 uniform vec3 u_cam_pos;
+// Background fragment-shader API (all optional, declare what you use):
+//   uniform float u_cam_yaw, u_cam_pitch, u_cam_dist, u_y_sign;
+//   uniform vec3  u_cam_vel;     camera velocity, world units/second
+//   uniform float u_cam_speed;   length(u_cam_vel)
+//   uniform float u_move_speed;  alias of u_cam_speed
+//   uniform vec2  u_cam_ang_vel; yaw/pitch rates, radians/second
+//   uniform float u_cam_dist_vel; zoom (cam_dist) rate, units/second
+// Shaders mentioning u_time or any movement uniform are redrawn every
+// frame; all others are cached and only re-rendered on camera changes.
 out vec4 frag_color;
 
 float hash21(vec2 p) {
@@ -266,6 +279,10 @@ xkb_options = "grp:alt_shift_toggle"
 # Custom GLSL fragment shader for the 3D background (path or "none")
 bg_shader = "__DIMWM_BG_SHADER__"
 
+# Background shader render scale relative to the output size (0.25 = quarter res).
+# Lower = cheaper GPU, blurrier background; 1.0 = full resolution. Percent also ok ("50%").
+bg_shader_scale = 0.25
+
 # Solid fallback background color when bg_shader = "none"
 bg_color = "#101018"
 
@@ -285,7 +302,7 @@ mouse_bind = Mod + C, none, rotate_z
 # Keyboard bindings: bind = MODS, KEY, ACTION
 # Modifiers: Mod, Super, Shift, Ctrl, Alt, None
 # Actions:
-#   exec <cmd>, screenshot, toggle_record, pause_record,
+#   exec <cmd>, screenshot, regionscreenshot, toggle_record, pause_record,
 #   close, focus_next, focus_prev, yaw_left, yaw_right,
 #   resize_up, resize_down, resize_left, resize_right,
 #   zoom_in, zoom_out, reset_view,
@@ -296,6 +313,7 @@ bind = Mod, Space, exec fuzzel
 bind = Mod, E, exec thunar
 bind = Mod, B, exec firefox
 bind = Mod, S, screenshot
+bind = Mod, P, regionscreenshot
 bind = Mod, R, toggle_record
 bind = Mod + Shift, P, pause_record
 bind = Mod, Q, close
@@ -326,6 +344,7 @@ fn default_binds() -> Vec<Keybind> {
         ("Mod", "E", "exec thunar"),
         ("Mod", "B", "exec firefox"),
         ("Mod", "S", "screenshot"),
+        ("Mod", "P", "regionscreenshot"),
         ("Mod", "R", "toggle_record"),
         ("Mod + Shift", "P", "pause_record"),
         ("Mod", "Q", "close"),
@@ -486,6 +505,21 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
     let mut additions = Vec::new();
     if !root_has_key(existing, "spawn_dist") && !root_has_key(existing, "window_dist") {
         additions.push("spawn_dist = 2.12".to_string());
+    }
+    if !root_has_key(existing, "bg_shader_scale") {
+        additions.push("bg_shader_scale = 0.25".to_string());
+    }
+    // Configs generated before the region-screenshot UI existed have no
+    // Mod+P bind (and any explicit bind list replaces the defaults), so
+    // add it when no bind line mentions the action. The actions comment
+    // in the template also contains the word, hence the line check.
+    let has_region_bind = existing.lines().any(|line| {
+        let l = strip_comment(line).trim().to_ascii_lowercase();
+        l.starts_with("bind")
+            && (l.contains("regionscreenshot") || l.contains("region_screenshot"))
+    });
+    if !has_region_bind {
+        additions.push("bind = Mod, P, regionscreenshot".to_string());
     }
     if !root_has_key(existing, "mouse_bind") && !has_table(existing, "mouse_bind") {
         additions.push(
@@ -704,6 +738,18 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
             "bg_shader" => {
                 custom_shader_path = Some(unquoted.to_string());
             }
+            "bg_shader_scale" | "bg_shader_resolution" | "shader_scale" | "bg_resolution_scale" => {
+                let (num, pct) = match unquoted.trim().strip_suffix('%') {
+                    Some(p) => (p, true),
+                    None => (unquoted, false),
+                };
+                if let Ok(n) = num.trim().parse::<f32>() {
+                    if n.is_finite() {
+                        let s = if pct { n / 100.0 } else { n };
+                        cfg.bg_shader_scale = s.clamp(0.01, 4.0);
+                    }
+                }
+            }
             "bind" => {
                 binds_specified = true;
                 let parsed = parse_bind_line(val).or_else(|| {
@@ -778,6 +824,7 @@ impl Config {
             xkb_options: "grp:alt_shift_toggle".to_string(),
             bg_color: [0.06, 0.06, 0.09],
             bg_shader_source: Some(default_shader_code()),
+            bg_shader_scale: 0.25,
             binds: Vec::new(),
             mouse_binds: Vec::new(),
         }
@@ -1054,6 +1101,7 @@ fn parse_action(s: &str) -> Option<Action> {
     }
     match s.to_ascii_lowercase().as_str() {
         "screenshot" => Some(Action::Screenshot),
+        "regionscreenshot" | "region_screenshot" | "region" => Some(Action::RegionScreenshot),
         "toggle_record" | "record" => Some(Action::ToggleRecord),
         "pause_record" | "record_pause" => Some(Action::PauseRecord),
         "close" | "close_window" | "killactive" => Some(Action::CloseWindow),

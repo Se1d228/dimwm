@@ -142,6 +142,10 @@ pub(crate) struct State {
     pub refresh_hz: u32,
     pub shader_dirty: bool,
     pub screenshot_requested: bool,
+    pub region_screenshot_active: bool,
+    pub region_screenshot_dragging: bool,
+    pub region_screenshot_start: (f64, f64),
+    pub region_screenshot_end: (f64, f64),
     pub record_toggle_requested: bool,
     pub record_pause_requested: bool,
     pub backend: ActiveBackend,
@@ -267,6 +271,10 @@ impl State {
             refresh_hz,
             shader_dirty: false,
             screenshot_requested: false,
+            region_screenshot_active: false,
+            region_screenshot_dragging: false,
+            region_screenshot_start: (init_x, init_y),
+            region_screenshot_end: (init_x, init_y),
             record_toggle_requested: false,
             record_pause_requested: false,
             backend,
@@ -315,6 +323,52 @@ impl State {
             running: true,
             start_time: Instant::now(),
         }
+    }
+
+    /// Smallest region (in pixels) a drag must cover to count as a
+    /// selection; anything smaller is treated as a stray click and cancels.
+    pub const REGION_SCREENSHOT_MIN: i32 = 8;
+
+    /// Normalized region-selection rectangle `(x, y, w, h)` clamped to the
+    /// output, or `None` while no meaningful drag has happened yet.
+    pub fn region_rect(
+        &self,
+        win_size: smithay::utils::Size<i32, smithay::utils::Physical>,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if win_size.w <= 0 || win_size.h <= 0 {
+            return None;
+        }
+        let x1 = self
+            .region_screenshot_start
+            .0
+            .min(self.region_screenshot_end.0)
+            .clamp(0.0, win_size.w as f64);
+        let y1 = self
+            .region_screenshot_start
+            .1
+            .min(self.region_screenshot_end.1)
+            .clamp(0.0, win_size.h as f64);
+        let x2 = self
+            .region_screenshot_start
+            .0
+            .max(self.region_screenshot_end.0)
+            .clamp(0.0, win_size.w as f64);
+        let y2 = self
+            .region_screenshot_start
+            .1
+            .max(self.region_screenshot_end.1)
+            .clamp(0.0, win_size.h as f64);
+        let w = (x2 - x1) as i32;
+        let h = (y2 - y1) as i32;
+        if w < Self::REGION_SCREENSHOT_MIN || h < Self::REGION_SCREENSHOT_MIN {
+            return None;
+        }
+        Some((x1 as i32, y1 as i32, w, h))
+    }
+
+    pub fn cancel_region_screenshot(&mut self) {
+        self.region_screenshot_active = false;
+        self.region_screenshot_dragging = false;
     }
 
     pub fn effective_fps(&self) -> u32 {
@@ -779,6 +833,17 @@ impl State {
             Action::Screenshot => {
                 self.screenshot_requested = true;
             }
+            Action::RegionScreenshot => {
+                if self.region_screenshot_active {
+                    // Pressing the bind again toggles selection off.
+                    self.cancel_region_screenshot();
+                } else {
+                    self.region_screenshot_active = true;
+                    self.region_screenshot_dragging = false;
+                    self.region_screenshot_start = self.cursor_pos;
+                    self.region_screenshot_end = self.cursor_pos;
+                }
+            }
             Action::ToggleRecord => {
                 self.record_toggle_requested = true;
             }
@@ -840,7 +905,8 @@ impl State {
                 match xkb_result {
                     Ok(()) => {
                         let shader_changed =
-                            self.config.bg_shader_source != old_config.bg_shader_source;
+                            self.config.bg_shader_source != old_config.bg_shader_source
+                                || self.config.bg_shader_scale != old_config.bg_shader_scale;
                         if shader_changed {
                             self.shader_dirty = true;
                         }
@@ -1198,61 +1264,99 @@ impl State {
     pub fn handle_input<I: smithay::backend::input::InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::PointerMotion { event } => {
-                let dx = event.delta_x() as f32;
-                let dy = event.delta_y() as f32;
-                let size = self.backend.size();
-                if self.active_mouse_action().is_none() && size.w > 0 && size.h > 0 {
-                    self.cursor_pos.0 =
-                        (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
-                    self.cursor_pos.1 =
-                        (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
-                }
-                self.process_pointer_move(dx, dy);
-            }
-            InputEvent::PointerMotionAbsolute { event } => {
-                let pos = (event.x(), event.y());
-                let (dx, dy) = if let Some((lx, ly)) = self.last_winit_pos {
-                    ((pos.0 - lx) as f32, (pos.1 - ly) as f32)
-                } else {
-                    (0.0, 0.0)
-                };
-                self.last_winit_pos = Some(pos);
-                if self.active_mouse_action().is_none() {
-                    self.cursor_pos = pos;
-                }
-                self.process_pointer_move(dx, dy);
-            }
-            InputEvent::PointerButton { event } => {
-                let code = event.button_code();
-                let state = event.state();
+    let dx = event.delta_x() as f32;
+    let dy = event.delta_y() as f32;
+    let size = self.backend.size();
+    if self.region_screenshot_active {
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 =
+                (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 =
+                (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
+        }
+        if self.region_screenshot_dragging {
+            self.region_screenshot_end = self.cursor_pos;
+        }
+        return;
+    }
+    if self.active_mouse_action().is_none() && size.w > 0 && size.h > 0 {
+        self.cursor_pos.0 =
+            (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+        self.cursor_pos.1 =
+            (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
+    }
+    self.process_pointer_move(dx, dy);
+}
+InputEvent::PointerMotionAbsolute { event } => {
+    let pos = (event.x(), event.y());
+    let (dx, dy) = if let Some((lx, ly)) = self.last_winit_pos {
+        ((pos.0 - lx) as f32, (pos.1 - ly) as f32)
+    } else {
+        (0.0, 0.0)
+    };
+    self.last_winit_pos = Some(pos);
+    if self.region_screenshot_active {
+        let size = self.backend.size();
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
+        }
+        if self.region_screenshot_dragging {
+            self.region_screenshot_end = self.cursor_pos;
+        }
+        return;
+    }
+    if self.active_mouse_action().is_none() {
+        self.cursor_pos = pos;
+    }
+    self.process_pointer_move(dx, dy);
+    }
+    InputEvent::PointerButton { event } => {
+        let code = event.button_code();
+        let state = event.state();
 
-                if state == ButtonState::Pressed {
-                    self.held_buttons.insert(code);
-                    if let Some(act) = self.active_mouse_action() {
-                        if Self::is_window_mouse_action(act) {
-                            self.sync_grab_state();
-                        }
-                        self.swallowed_buttons.insert(code);
-                        return;
-                    }
-                    if self.win_pressed {
-                        self.swallowed_buttons.insert(code);
-                        return;
-                    }
-                } else {
-                    let was_swallowed = self.swallowed_buttons.remove(&code);
-                    let had_grab = self.manipulated_win.is_some();
-                    self.held_buttons.remove(&code);
-                    self.sync_grab_state();
-                    if was_swallowed || had_grab || self.win_pressed {
-                        return;
+        if self.region_screenshot_active {
+            if state == ButtonState::Pressed {
+                if code == 0x110 {
+                    // лкм — начинаем тянуть рамку
+                    self.region_screenshot_dragging = true;
+                    self.region_screenshot_start = self.cursor_pos;
+                    self.region_screenshot_end = self.cursor_pos;
+                } else if code == 0x111 {
+                    // пкм — отмена
+                    self.region_screenshot_active = false;
+                    self.region_screenshot_dragging = false;
+                }
+                self.swallowed_buttons.insert(code);
+            } else {
+                self.swallowed_buttons.remove(&code);
+                self.held_buttons.remove(&code);
+                if code == 0x110 && self.region_screenshot_dragging {
+                    self.region_screenshot_dragging = false;
+                    let win_size = self.backend.size();
+                    if self.region_rect(win_size).is_some() {
+                        // Captured (and selection cleared) by the main loop
+                        // after the next render, so the overlay frame still
+                        // on screen is not what gets read back.
+                        self.screenshot_requested = true;
+                    } else {
+                        // Press-and-release without a real drag: stray click.
+                        self.cancel_region_screenshot();
                     }
                 }
+            }
+            return;
+        }
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = InputTime::now();
 
                 if state == ButtonState::Pressed {
+                    // If region screenshot is active, swallow the click and track
+                    if self.region_screenshot_active {
+                        self.swallowed_buttons.insert(code);
+                        return;
+                    }
                     match self.raycast_target() {
                         Some(RaycastHit::Popup {
                             surf,
@@ -1324,6 +1428,20 @@ impl State {
                             }
                         }
                     }
+                } else {
+                    // If region screenshot was active, capture the screenshot on release
+                    if self.region_screenshot_active {
+                        self.screenshot_requested = true;
+                        // Keep region_screenshot_active true; it will be
+                        // reset in main.rs after the capture is done
+                    }
+                    let was_swallowed = self.swallowed_buttons.remove(&code);
+                    let had_grab = self.manipulated_win.is_some();
+                    self.held_buttons.remove(&code);
+                    self.sync_grab_state();
+                    if was_swallowed || had_grab {
+                        return;
+                    }
                 }
 
                 if let Some(ptr) = self.seat.get_pointer() {
@@ -1340,6 +1458,10 @@ impl State {
                 }
             }
             InputEvent::PointerAxis { event } => {
+                if self.region_screenshot_active {
+                    // No scroll-zooming the scene behind the selection UI.
+                    return;
+                }
                 if self.win_pressed {
                     let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
                         -(v120 as f32) / 120.0
@@ -1448,6 +1570,22 @@ impl State {
 
                             if key_state == KeyState::Pressed {
                                 let raw = sym.raw();
+                                if state.region_screenshot_active {
+                                    // Selection UI owns the keyboard: Esc cancels,
+                                    // Enter confirms the current rectangle, and
+                                    // everything else (including the Mod+P bind
+                                    // itself) is swallowed so nothing leaks to
+                                    // the focused client or re-triggers binds.
+                                    if sym == Keysym::Escape {
+                                        state.cancel_region_screenshot();
+                                    } else if sym == Keysym::Return {
+                                        let win_size = state.backend.size();
+                                        if state.region_rect(win_size).is_some() {
+                                            state.screenshot_requested = true;
+                                        }
+                                    }
+                                    return FilterResult::Intercept(());
+                                }
                                 if (Keysym::XF86_Switch_VT_1.raw()..=Keysym::XF86_Switch_VT_12.raw())
                                     .contains(&raw)
                                 {

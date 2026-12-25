@@ -18,6 +18,17 @@ pub(crate) const QUAD_HALF_W: f32 = 0.8;
 pub(crate) const QUAD_HALF_H: f32 = 0.55;
 pub(crate) const FOV_Y_DEG: f32 = 45.0;
 
+/// Exponential approach with a snap-to-target dead zone so animations
+/// actually settle (invisible <0.01% jump) instead of decaying forever.
+fn approach(cur: f32, target: f32, rate: f32) -> f32 {
+    let next = cur + (target - cur) * rate;
+    if (target - next).abs() < 1e-4 {
+        target
+    } else {
+        next
+    }
+}
+
 fn ease_out_back(x: f32) -> f32 {
     let c1 = 1.70158;
     let c3 = c1 + 1.0;
@@ -169,6 +180,12 @@ impl Window3D {
             return;
         }
 
+        // Nothing to integrate or damp: skip the per-window exp() calls.
+        // (Grabbed windows are driven by pointer handlers, not here.)
+        if self.vel == Vec3::ZERO && self.ang_vel == Vec3::ZERO {
+            return;
+        }
+
         // Integrate linear inertia after release (pointer drives position while grabbed)
         if !is_grabbed {
             self.pos += self.vel * dt;
@@ -201,6 +218,44 @@ impl Window3D {
     }
 
     pub fn step_anim(&mut self, dt: f32, is_focused: bool, is_hovered: bool) {
+        let target_fs = if self.is_fullscreen && !self.closing {
+            1.0
+        } else {
+            0.0
+        };
+        let target_focus = if is_focused && !self.closing && !self.is_fullscreen {
+            1.0
+        } else {
+            0.0
+        };
+        let target_hover = if is_hovered && !self.closing && !self.is_fullscreen {
+            1.0
+        } else {
+            0.0
+        };
+        let goal_tilt = if is_hovered && !self.closing && !self.is_fullscreen {
+            self.target_hover_tilt
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Fully settled: every approach() below is a no-op and neither
+        // animation clock advances, so skip the exp() rates entirely.
+        // (Mirrors is_settled(); the wobble in transform_parts is a pure
+        // function of elapsed time and is unaffected.)
+        if self.spawn_t >= 1.0
+            && (!self.closing || self.close_t >= 1.0)
+            && self.fullscreen_t == target_fs
+            && self.focus_anim == target_focus
+            && self.hover_anim == target_hover
+            && self.cur_scale == self.target_scale
+            && self.hover_tilt == goal_tilt
+            && self.drag_bank == 0.0
+            && self.drag_pitch_vel == 0.0
+        {
+            return;
+        }
+
         let fast = 1.0 - (-16.0 * dt).exp();
         let med = 1.0 - (-11.0 * dt).exp();
         let bank_decay = 1.0 - (-10.0 * dt).exp();
@@ -212,39 +267,64 @@ impl Window3D {
             self.close_t = (self.close_t + dt * 3.1).min(1.0);
         }
 
+        self.fullscreen_t = approach(self.fullscreen_t, target_fs, fast);
+        self.focus_anim = approach(self.focus_anim, target_focus, med);
+        self.hover_anim = approach(self.hover_anim, target_hover, fast);
+
+        self.cur_scale.0 = approach(self.cur_scale.0, self.target_scale.0, fast);
+        self.cur_scale.1 = approach(self.cur_scale.1, self.target_scale.1, fast);
+        self.hover_tilt.0 = approach(self.hover_tilt.0, goal_tilt.0, fast);
+        self.hover_tilt.1 = approach(self.hover_tilt.1, goal_tilt.1, fast);
+
+        self.drag_bank = approach(self.drag_bank, 0.0, bank_decay);
+        self.drag_pitch_vel = approach(self.drag_pitch_vel, 0.0, bank_decay);
+    }
+
+    /// True when nothing about this window will change next frame
+    /// (used to skip presenting frames while the scene is static).
+    pub fn is_settled(&self, is_focused: bool, is_hovered: bool) -> bool {
+        if self.spawn_t < 1.0 || (self.closing && self.close_t < 1.0) {
+            return false;
+        }
+        if self.vel != Vec3::ZERO || self.ang_vel != Vec3::ZERO {
+            return false;
+        }
         let target_fs = if self.is_fullscreen && !self.closing {
             1.0
         } else {
             0.0
         };
-        self.fullscreen_t += (target_fs - self.fullscreen_t) * fast;
-
+        if self.fullscreen_t != target_fs {
+            return false;
+        }
         let target_focus = if is_focused && !self.closing && !self.is_fullscreen {
             1.0
         } else {
             0.0
         };
+        if self.focus_anim != target_focus {
+            return false;
+        }
         let target_hover = if is_hovered && !self.closing && !self.is_fullscreen {
             1.0
         } else {
             0.0
         };
-        self.focus_anim += (target_focus - self.focus_anim) * med;
-        self.hover_anim += (target_hover - self.hover_anim) * fast;
-
-        self.cur_scale.0 += (self.target_scale.0 - self.cur_scale.0) * fast;
-        self.cur_scale.1 += (self.target_scale.1 - self.cur_scale.1) * fast;
-
+        if self.hover_anim != target_hover {
+            return false;
+        }
+        if self.cur_scale != self.target_scale {
+            return false;
+        }
         let goal_tilt = if is_hovered && !self.closing && !self.is_fullscreen {
             self.target_hover_tilt
         } else {
             (0.0, 0.0)
         };
-        self.hover_tilt.0 += (goal_tilt.0 - self.hover_tilt.0) * fast;
-        self.hover_tilt.1 += (goal_tilt.1 - self.hover_tilt.1) * fast;
-
-        self.drag_bank += (0.0 - self.drag_bank) * bank_decay;
-        self.drag_pitch_vel += (0.0 - self.drag_pitch_vel) * bank_decay;
+        if self.hover_tilt != goal_tilt {
+            return false;
+        }
+        self.drag_bank == 0.0 && self.drag_pitch_vel == 0.0
     }
 
     pub fn alpha(&self) -> f32 {
@@ -355,7 +435,19 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
         return;
     }
 
+    // Extents and orientation axes never change during resolution (only
+    // positions/velocities do), so precompute them once instead of
+    // re-rotating quaternions for every pair in every iteration.
+    let cache: Vec<(Vec3, [Vec3; 3])> = windows
+        .iter()
+        .map(|w| {
+            let r = w.orientation;
+            (w.half_extents(), [r * Vec3::X, r * Vec3::Y, r * Vec3::Z])
+        })
+        .collect();
+
     for _iter in 0..3 {
+        let mut moved = false;
         for i in 0..n {
             for j in (i + 1)..n {
                 if windows[i].closing
@@ -368,8 +460,8 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
 
                 let pos_a = windows[i].pos;
                 let pos_b = windows[j].pos;
-                let ext_a = windows[i].half_extents();
-                let ext_b = windows[j].half_extents();
+                let ext_a = cache[i].0;
+                let ext_b = cache[j].0;
 
                 // Broad-phase bounding sphere rejection
                 let r_sum = ext_a.length() + ext_b.length();
@@ -377,10 +469,8 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
                     continue;
                 }
 
-                let rot_a = windows[i].orientation;
-                let rot_b = windows[j].orientation;
-                let axes_a = [rot_a * Vec3::X, rot_a * Vec3::Y, rot_a * Vec3::Z];
-                let axes_b = [rot_b * Vec3::X, rot_b * Vec3::Y, rot_b * Vec3::Z];
+                let axes_a = cache[i].1;
+                let axes_b = cache[j].1;
 
                 let t_vec = pos_b - pos_a;
                 let mut min_pen = f32::MAX;
@@ -441,6 +531,7 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
                 let push = best_axis * (min_pen * 1.02);
                 windows[i].pos -= push * w_a;
                 windows[j].pos += push * w_b;
+                moved = true;
 
                 // Impulse exchange along the collision normal
                 let rel_vel = windows[j].vel - windows[i].vel;
@@ -464,6 +555,11 @@ pub(crate) fn resolve_window_collisions(windows: &mut [Window3D], grabbed_idx: O
                 }
             }
         }
+        // No pair collided this iteration: state is unchanged, so any
+        // further iteration would repeat the identical SAT verdicts.
+        if !moved {
+            break;
+        }
     }
 }
 
@@ -481,9 +577,10 @@ pub(crate) struct Layer3D {
 impl Layer3D {
     pub fn update_size(&mut self, w: i32, h: i32) {
         if w > 0 && h > 0 {
-            if self.logical_size != (w as f64, h as f64) {
-                self.dirty = true;
-            }
+            // Note: deliberately does not set `dirty`. This is called from the
+            // render loop right after the surface texture was (re-)rendered at
+            // exactly this size, so marking dirty would force one redundant
+            // full re-render per resize. New content sets dirty via commit.
             self.logical_size = (w as f64, h as f64);
             self.quad_scale = (
                 (w as f32 / REF_WIN_W).clamp(0.08, 1.6),
@@ -496,6 +593,10 @@ impl Layer3D {
         if self.spawn_t < 1.0 {
             self.spawn_t = (self.spawn_t + dt * 3.2).min(1.0);
         }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.spawn_t >= 1.0
     }
 
     pub fn aspect(&self) -> f32 {
@@ -561,6 +662,10 @@ impl Popup3D {
 
     pub fn ease(&self) -> f32 {
         ease_out_back(self.spawn_t)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.spawn_t >= 1.0
     }
 }
 

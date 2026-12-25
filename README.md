@@ -2,7 +2,7 @@
 ###### an expansion of what a wm can be
 
 ## important warning
-this is ***entirely vibecoded software*** with an ***experimental concept***. i'm serious, this has not been tested anywhere outside of my own PC.
+this is ***entirely vibecoded software*** with an ***experimental concept***. i'm serious, this has not been tested anywhere outside of my(and very few people's) own PC.
 
 you probably **WILL NOT** be able to daily drive this. i myself do, but 3d workspaces are an experiment not a thing proven to be daily drivable.
 
@@ -27,6 +27,10 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 - `spawn_dist = X.X` : distance of a window spawned by default from the camera, default to around 2
 
 - `bg_shader = "X"` : path to a GLSL shader used as the background for dimwm
+
+- `bg_shader_scale = X.X` : render scale of the background shader relative to the output size (default `0.25`, i.e. quarter resolution; `1.0` is full res, `"50%"` also works). Lower values are much cheaper on the GPU but blurrier.
+
+the background fragment shader can declare these uniforms: `u_time`, `u_resolution`, `u_cam_pos`, `u_cam_yaw`, `u_cam_pitch`, `u_cam_dist`, `u_y_sign`, plus camera movement: `u_cam_vel` (vec3 velocity, units/sec), `u_cam_speed` / `u_move_speed` (float, its length), `u_cam_ang_vel` (vec2 yaw/pitch rates, rad/sec) and `u_cam_dist_vel` (float zoom rate). Shaders using `u_time` or the movement uniforms redraw every frame; others are cached and only re-render when the camera moves.
 
 the other ones are pretty obvious i assume.
 

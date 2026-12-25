@@ -40,13 +40,15 @@ use smithay::{
     wayland::compositor::CompositorClientState,
 };
 
+use glam::{Vec2, Vec3};
+
 use crate::{
     config::Config,
     render::{
-        read_fbo_rgba, render_3d_offscreen, save_screenshot_and_copy, Gl3dPipeline, HudState,
-        ScreenRecorder,
+        quad_visible, read_fbo_rgba, read_fbo_rgba_region, render_3d_offscreen,
+        save_screenshot_and_copy, CamMotion, Gl3dPipeline, HudState, ScreenRecorder,
     },
-    scene::resolve_window_collisions,
+    scene::{compute_popup_model, resolve_window_collisions},
     state::{ActiveBackend, ClientState, State},
 };
 
@@ -294,7 +296,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut offscreen_tex: Option<(Size<i32, BufferCoord>, GlesTexture)> = None;
     let mut recorder: Option<ScreenRecorder> = None;
     let mut saved_toast: Option<(String, Instant)> = None;
+    let mut screenshot_toast: Option<(String, u32, u32, Instant)> = None;
     let mut last_frame = Instant::now();
+
+    // Snapshot of the last presented frame, for idle frame-skip: when the
+    // scene is completely static the previous buffer stays on screen and
+    // no GPU work happens at all. Time-dependent effects (background
+    // shader u_time, window float wobble, border shimmer) are NOT
+    // throttled: while any of them is live we present every loop at the
+    // configured fps, and stay fast by making those frames cheap
+    // (quarter-res background shader, dirty-gated surface textures,
+    // frustum-culled windows) instead of by capping the animation rate.
+    let mut rendered_once = false;
+    let mut last_render_size: Option<Size<i32, Physical>> = None;
+    let mut last_render_cursor: (f64, f64) = (f64::NAN, f64::NAN);
+    let mut last_render_focused: usize = usize::MAX;
+    let mut last_render_counts: (usize, usize, usize) = (usize::MAX, usize::MAX, usize::MAX);
+    let mut last_render_hud: Option<HudState> = None;
+    let mut last_render_bg: [f32; 3] = [f32::NAN; 3];
+
+    // Camera-motion tracking for the background shader API (u_cam_vel /
+    // u_cam_speed / u_cam_ang_vel / u_cam_dist_vel). Raw per-frame deltas
+    // are exponentially smoothed so shaders see a stable speed instead
+    // of frame-rate jitter, then snapped to exactly zero once settled.
+    let mut prev_cam_pos = Vec3::ZERO;
+    let mut prev_cam_yaw = 0.0_f32;
+    let mut prev_cam_pitch = 0.0_f32;
+    let mut prev_cam_dist = 0.0_f32;
+    let mut cam_motion = CamMotion::default();
 
     while state.running {
         if SIGUSR1_SCREENSHOT.swap(false, Ordering::SeqCst) {
@@ -304,8 +333,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             state.record_toggle_requested = true;
         }
 
+        let mut force_frame = false;
         if state.shader_dirty {
             state.shader_dirty = false;
+            force_frame = true;
             let src = state.config.bg_shader_source.clone();
             let _ = state.backend.renderer().with_context(|gl| unsafe {
                 pipeline.reload_bg_shader(gl, src.as_deref());
@@ -340,6 +371,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.cam_yaw += (state.target_yaw - state.cam_yaw) * smooth;
         state.cam_pitch += (state.target_pitch - state.cam_pitch) * smooth;
         state.cam_dist += (state.target_dist - state.cam_dist) * smooth;
+        // Snap the (invisible) asymptotic tail so a settled camera is
+        // exactly at its target and the scene can become fully static.
+        if (state.target_pos - state.cam_pos).length() < 1e-5 {
+            state.cam_pos = state.target_pos;
+        }
+        if (state.target_yaw - state.cam_yaw).abs() < 1e-5 {
+            state.cam_yaw = state.target_yaw;
+        }
+        if (state.target_pitch - state.cam_pitch).abs() < 1e-5 {
+            state.cam_pitch = state.target_pitch;
+        }
+        if (state.target_dist - state.cam_dist).abs() < 1e-5 {
+            state.cam_dist = state.target_dist;
+        }
+
+        // Derive this frame's camera velocity (units/sec, rad/sec for
+        // yaw/pitch) from the smoothed positions above.
+        if dt > 1e-6 {
+            let alpha = 1.0 - (-12.0 * dt).exp();
+            let raw_vel = (state.cam_pos - prev_cam_pos) / dt;
+            let raw_ang = Vec2::new(
+                (state.cam_yaw - prev_cam_yaw) / dt,
+                (state.cam_pitch - prev_cam_pitch) / dt,
+            );
+            let raw_dist_vel = (state.cam_dist - prev_cam_dist) / dt;
+            cam_motion.vel += (raw_vel - cam_motion.vel) * alpha;
+            cam_motion.ang_vel += (raw_ang - cam_motion.ang_vel) * alpha;
+            cam_motion.dist_vel += (raw_dist_vel - cam_motion.dist_vel) * alpha;
+            if cam_motion.vel.length_squared() < 1e-8 {
+                cam_motion.vel = Vec3::ZERO;
+            }
+            if cam_motion.ang_vel.length_squared() < 1e-10 {
+                cam_motion.ang_vel = Vec2::ZERO;
+            }
+            if cam_motion.dist_vel.abs() < 1e-5 {
+                cam_motion.dist_vel = 0.0;
+            }
+        }
+        prev_cam_pos = state.cam_pos;
+        prev_cam_yaw = state.cam_yaw;
+        prev_cam_pitch = state.cam_pitch;
+        prev_cam_dist = state.cam_dist;
 
         // 1. Step window inertia physics
         let grabbed_idx = if state.space_pressed {
@@ -398,6 +471,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         state.auto_focus_visible();
 
+        let mut loop_idle = false;
         let win_size = state.backend.size();
         let vp = state.view_proj();
         let bg = state.config.bg_color;
@@ -434,6 +508,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     saved_toast = None;
                 }
             }
+            if let Some((_, _, _, shown_at)) = &screenshot_toast {
+                if shown_at.elapsed() > Duration::from_millis(2500) {
+                    screenshot_toast = None;
+                }
+            }
 
             let hud_state = if let Some(ref rec) = recorder {
                 let (pause_key, stop_key) = state.config.recording_bind_labels();
@@ -443,6 +522,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     pause_key,
                     stop_key,
                 })
+            } else if let Some((filename, w, h, _)) = &screenshot_toast {
+                Some(HudState::Screenshot {
+                    filename: filename.clone(),
+                    w: *w,
+                    h: *h,
+                })
             } else {
                 saved_toast
                     .as_ref()
@@ -451,10 +536,114 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     })
             };
 
+            // --- Idle frame-skip -------------------------------------
+            // A frame must be presented iff anything visible changed since
+            // the last presented frame. Dirty surfaces belonging to
+            // off-screen windows don't count (they re-render on becoming
+            // visible, which itself flips camera/visibility state).
+            let camera_settled = state.cam_pos == state.target_pos
+                && state.cam_yaw == state.target_yaw
+                && state.cam_pitch == state.target_pitch
+                && state.cam_dist == state.target_dist;
+            let mut scene_changed = force_frame
+                || !rendered_once
+                || state.region_screenshot_active
+                || !camera_settled
+                || last_render_size != Some(win_size)
+                // The cursor quad is only drawn from cursor_pos on TTY;
+                // on winit the host draws the cursor, so moves are free
+                // (hover effects are covered by is_settled below).
+                || (is_tty && state.cursor_pos != last_render_cursor)
+                || state.focused_idx != last_render_focused
+                || (state.windows.len(), state.layers.len(), state.popups.len())
+                    != last_render_counts
+                || hud_state != last_render_hud
+                || bg != last_render_bg;
+            if !scene_changed {
+                'scene_scan: {
+                    for (i, win) in state.windows.iter().enumerate() {
+                        let hovered = state.hovered_idx == Some(i);
+                        if !win.is_settled(i == state.focused_idx, hovered) {
+                            scene_changed = true;
+                            break 'scene_scan;
+                        }
+                        if win.dirty && win.is_visible(vp, state.cam_dist, elapsed_secs) {
+                            scene_changed = true;
+                            break 'scene_scan;
+                        }
+                    }
+                    for layer in &state.layers {
+                        if layer.dirty || !layer.is_settled() {
+                            scene_changed = true;
+                            break 'scene_scan;
+                        }
+                    }
+                    for (p_idx, popup) in state.popups.iter().enumerate() {
+                        if !popup.is_settled() {
+                            scene_changed = true;
+                            break 'scene_scan;
+                        }
+                        if !popup.dirty {
+                            continue;
+                        }
+                        // A dirty popup merged into an off-screen parent is
+                        // not re-rendered by the render pass (its dirty flag
+                        // stays set), so counting it unconditionally would
+                        // force full-rate frames forever. Count it only
+                        // when actually on screen; becoming visible flips
+                        // camera/visibility state and renders next frame.
+                        let on_screen = popup.offscreen.is_none()
+                            || !popup.visible
+                            || compute_popup_model(
+                                p_idx,
+                                &state.popups,
+                                &state.windows,
+                                &state.layers,
+                                state.focused_idx,
+                                state.cam_pos,
+                                state.cam_yaw,
+                                state.cam_pitch,
+                                state.cam_dist,
+                                elapsed_secs,
+                            )
+                            .is_some_and(|(model, _, _)| quad_visible(vp * model));
+                        if on_screen {
+                            scene_changed = true;
+                            break 'scene_scan;
+                        }
+                    }
+                }
+            }
+            // Perpetual time-based animation (bg u_time, window wobble and
+            // border shimmer) renders at the full configured fps: the
+            // event-loop dispatch timeout below paces it, exactly like an
+            // actively-changing scene. Only a completely static scene
+            // (no windows, static/no bg shader, no recorder) skips frames.
+            let time_dependent = !state.windows.is_empty()
+                || pipeline.bg_uses_time()
+                || recorder.is_some()
+                || state.screenshot_requested
+                || state.region_screenshot_active;
+            let should_render = scene_changed || time_dependent;
+            loop_idle = !should_render;
+            let mut presented = false;
+
             let buf_size: Size<i32, BufferCoord> = (win_size.w, win_size.h).into();
             let dst_rect = Rectangle::from_size(win_size);
             let src_rect = Rectangle::from_size(buf_size).to_f64();
 
+            // Snapshot selection UI state before the mutable backend borrow.
+            let region_overlay = if state.region_screenshot_active {
+                Some((
+                    state.region_rect(win_size).unwrap_or((0, 0, 0, 0)),
+                    state.region_screenshot_dragging,
+                    state.cursor_pos,
+                ))
+            } else {
+                None
+            };
+
+            if should_render {
             match &mut state.backend {
                 ActiveBackend::Winit(winit_backend) => {
                     render_3d_offscreen(
@@ -470,9 +659,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         state.cam_yaw,
                         state.cam_pitch,
                         state.cam_dist,
+                        cam_motion,
                         bg,
+                        state.config.bg_shader_scale,
                         elapsed_secs,
                         state.cursor_pos,
+                        false,
                         false,
                         win_size,
                     )?;
@@ -480,7 +672,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let (renderer, mut fb) = winit_backend.bind()?;
                         let mut frame = renderer.render(&mut fb, win_size, Transform::Normal)?;
-                        frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
+                        // The offscreen texture covers dst_rect completely,
+                        // so clearing first would be a wasted full-screen fill.
                         if let Some((_, ref tex)) = offscreen_tex {
                             frame.render_texture_from_to(
                                 tex,
@@ -491,13 +684,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 Transform::Flipped180,
                                 1.0,
                             )?;
+                        } else {
+                            frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                         }
                         let _ = frame.finish()?;
                         if let Some(ref hud) = hud_state {
                             pipeline.render_hud(renderer, hud, win_size, false);
                         }
+                        if let Some((rect, dragging, cursor)) = region_overlay {
+                            pipeline.render_region_overlay(
+                                renderer, rect, dragging, cursor, win_size, false,
+                            );
+                        }
                     }
                     winit_backend.submit(None)?;
+                    presented = true;
                 }
                 ActiveBackend::Tty {
                     renderer,
@@ -519,10 +720,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             state.cam_yaw,
                             state.cam_pitch,
                             state.cam_dist,
+                            cam_motion,
                             bg,
+                            state.config.bg_shader_scale,
                             elapsed_secs,
                             state.cursor_pos,
                             true,
+                            // The selection UI's crosshair replaces the
+                            // composited cursor, keeping it out of captures.
+                            !state.region_screenshot_active,
                             win_size,
                         )?;
 
@@ -531,7 +737,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut fb = renderer.bind(&mut dmabuf)?;
                                 let mut frame =
                                     renderer.render(&mut fb, win_size, Transform::Normal)?;
-                                frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                                 if let Some((_, ref tex)) = offscreen_tex {
                                     frame.render_texture_from_to(
                                         tex,
@@ -542,52 +747,98 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         Transform::Normal,
                                         1.0,
                                     )?;
+                                } else {
+                                    frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                                 }
                                 let _ = frame.finish()?;
                                 if let Some(ref hud) = hud_state {
                                     pipeline.render_hud(renderer, hud, win_size, true);
                                 }
+                                if let Some((rect, dragging, cursor)) = region_overlay {
+                                    pipeline.render_region_overlay(
+                                        renderer, rect, dragging, cursor, win_size, true,
+                                    );
+                                }
                             }
                             if surface.queue_buffer(None, None, ()).is_ok() {
                                 *waiting_for_vblank = true;
+                                presented = true;
                             }
                         }
                     }
                 }
             }
+            } // if should_render
+
+            if presented {
+                rendered_once = true;
+                last_render_size = Some(win_size);
+                last_render_cursor = state.cursor_pos;
+                last_render_focused = state.focused_idx;
+                last_render_counts = (
+                    state.windows.len(),
+                    state.layers.len(),
+                    state.popups.len(),
+                );
+                last_render_hud.clone_from(&hud_state);
+                last_render_bg = bg;
+            }
 
             if state.screenshot_requested {
+                // Full-screen captures read from the origin; region captures
+                // use the clamped selection rectangle. (Previously the
+                // full-screen path passed the stale selection start as the
+                // read offset, reading out of bounds.)
+                let (cap_x, cap_y, cap_w, cap_h) = match state.region_rect(win_size) {
+                    Some(rect) if state.region_screenshot_active => rect,
+                    _ => (0, 0, win_size.w, win_size.h),
+                };
+
                 if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
                     state.screenshot_requested = false;
-                    if let Some(rgba) = read_fbo_rgba(
+                    state.cancel_region_screenshot();
+                    if let Some(rgba) = read_fbo_rgba_region(
                         state.backend.renderer(),
-                        &pipeline,
+                        &mut pipeline,
                         tex_id,
-                        win_size.w,
-                        win_size.h,
-                        !is_tty,
+                        cap_w,
+                        cap_h,
+                        cap_x,
+                        cap_y,
                     ) {
-                        save_screenshot_and_copy(
+                        let filename = save_screenshot_and_copy(
                             rgba,
-                            win_size.w as u32,
-                            win_size.h as u32,
+                            cap_w as u32,
+                            cap_h as u32,
                             &state.socket_name,
                         );
+                        screenshot_toast = Some((
+                            filename,
+                            cap_w as u32,
+                            cap_h as u32,
+                            Instant::now(),
+                        ));
                     }
                 }
             }
 
             if let Some(ref mut rec) = recorder {
-                if !rec.paused && rec.last_frame_time.elapsed() >= rec.frame_interval {
+                // Reading wider/taller than the offscreen texture is an
+                // out-of-bounds glReadPixels (silent black frames); skip
+                // capture while the output is smaller than at record start.
+                if !rec.paused
+                    && rec.width <= win_size.w
+                    && rec.height <= win_size.h
+                    && rec.last_frame_time.elapsed() >= rec.frame_interval
+                {
                     if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
                         rec.last_frame_time = Instant::now();
                         if let Some(rgba) = read_fbo_rgba(
                             state.backend.renderer(),
-                            &pipeline,
+                            &mut pipeline,
                             tex_id,
                             rec.width,
                             rec.height,
-                            !is_tty,
                         ) {
                             rec.push_frame(rgba);
                         }
@@ -629,7 +880,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let target_fps = state.effective_fps();
         let frame_budget = Duration::from_micros(1_000_000 / target_fps as u64);
-        event_loop.dispatch(Some(frame_budget), &mut state)?;
+        // Fully static scene on TTY: sleep longer between iterations.
+        // libinput/DRM/session are calloop sources, so input still wakes
+        // dispatch instantly. On winit events are polled per iteration,
+        // so lengthening the timeout there would add input latency.
+        let dispatch_timeout = if loop_idle && state.backend.is_tty() {
+            Duration::from_millis(50)
+        } else {
+            frame_budget
+        };
+        event_loop.dispatch(Some(dispatch_timeout), &mut state)?;
         display.dispatch_clients(&mut state)?;
         display.flush_clients()?;
     }

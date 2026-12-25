@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use glow::HasContext;
 use smithay::{
     backend::{
@@ -142,7 +142,10 @@ impl ScreenRecorder {
             }
         };
 
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        // Bounded queue of full frames: 2 queued + 1 in the writer thread
+        // caps recording RAM at ~3 frames instead of ~5 (a 4K RGBA frame
+        // is ~33 MB). Frames already drop (try_send) when ffmpeg lags.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
         let saved_path = path.clone();
 
         let worker = thread::spawn(move || {
@@ -403,6 +406,11 @@ pub(crate) enum HudState {
     Saved {
         filename: String,
     },
+    Screenshot {
+        filename: String,
+        w: u32,
+        h: u32,
+    },
 }
 
 fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
@@ -413,7 +421,7 @@ fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
     let border_col: [u8; 3] = match state {
         HudState::Recording { paused: false, .. } => [245, 169, 184],
         HudState::Recording { paused: true, .. } => [91, 206, 250],
-        HudState::Saved { .. } => [158, 230, 250],
+        HudState::Saved { .. } | HudState::Screenshot { .. } => [158, 230, 250],
     };
 
     let half_w = w as f32 * 0.5;
@@ -503,13 +511,94 @@ fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
             let path_line = format!("~/Videos/{filename}");
             draw_text_rgba(&mut buf, w, h, 18, 46, 1, &path_line, [245, 245, 255, 240]);
         }
+        HudState::Screenshot {
+            filename,
+            w: shot_w,
+            h: shot_h,
+        } => {
+            draw_text_rgba(&mut buf, w, h, 18, 15, 2, "SAVED", [158, 230, 250, 255]);
+            let path_line = format!("~/Pictures/{filename} {shot_w}x{shot_h}");
+            draw_text_rgba(&mut buf, w, h, 18, 46, 1, &path_line, [245, 245, 255, 240]);
+        }
     }
 
     buf
 }
 
+/// Fixed backing texture for the region-selection label; only the used
+/// top-left sub-rectangle is sampled (see `u_uv_rect` in the quad shader).
+const REGION_LABEL_W: i32 = 512;
+const REGION_LABEL_H: i32 = 128;
+
+/// Rasterizes the selection label into a fixed-size RGBA buffer and returns
+/// `(buffer, used_w, used_h)`. Before a drag starts this is the hint pill;
+/// while dragging it is the live `W x H` readout.
+fn rasterize_region_label_rgba(
+    dragging: bool,
+    sel_w: i32,
+    sel_h: i32,
+) -> (Vec<u8>, i32, i32) {
+    let (lines, used_w, used_h): (Vec<(String, i32, i32, [u8; 4])>, i32, i32) = if dragging {
+        let text = format!("{sel_w} x {sel_h}");
+        let tw = text.chars().count() as i32 * 8 * 2;
+        (
+            vec![(text, 10, 8, [245, 245, 255, 255])],
+            tw + 20,
+            8 * 2 + 16,
+        )
+    } else {
+        let title = "DRAG TO SELECT".to_string();
+        let hint = "ESC OR RMB CANCEL - ENTER CONFIRMS".to_string();
+        let tw = title.chars().count() as i32 * 8 * 2;
+        let hw = hint.chars().count() as i32 * 8;
+        (
+            vec![
+                (title, 10, 8, [158, 230, 250, 255]),
+                (hint, 10, 8 * 2 + 12, [215, 222, 240, 240]),
+            ],
+            tw.max(hw) + 20,
+            8 * 2 + 8 + 12 + 8,
+        )
+    };
+    let (used_w, used_h) = (used_w.min(REGION_LABEL_W), used_h.min(REGION_LABEL_H));
+
+    let mut buf = vec![0u8; (REGION_LABEL_W * REGION_LABEL_H * 4) as usize];
+    let r = 10.0_f32;
+    for py in 0..used_h {
+        for px in 0..used_w {
+            let x = px as f32 + 0.5 - used_w as f32 * 0.5;
+            let y = py as f32 + 0.5 - used_h as f32 * 0.5;
+            let qx = x.abs() - (used_w as f32 * 0.5 - r - 1.0);
+            let qy = y.abs() - (used_h as f32 * 0.5 - r - 1.0);
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let mask = (0.5 - dist).clamp(0.0, 1.0);
+            if mask <= 0.0 {
+                continue;
+            }
+            let (rgb, base_a) = if dist > -2.0 {
+                ([158, 230, 250], 0.92)
+            } else {
+                ([23, 25, 35], 0.86)
+            };
+            let idx = ((py * REGION_LABEL_W + px) * 4) as usize;
+            buf[idx] = rgb[0];
+            buf[idx + 1] = rgb[1];
+            buf[idx + 2] = rgb[2];
+            buf[idx + 3] = (mask * base_a * 255.0) as u8;
+        }
+    }
+    for (text, x, y, color) in &lines {
+        draw_text_rgba(&mut buf, REGION_LABEL_W, REGION_LABEL_H, *x, *y, if *y == 8 { 2 } else { 1 }, text, *color);
+    }
+    (buf, used_w, used_h)
+}
+
 struct BgShaderProgram {
     program: glow::Program,
+    uses_time: bool,
+    /// Shader reads a camera-movement uniform, so its output depends on
+    /// motion (not just camera position) and must bypass the cache.
+    uses_cam_speed: bool,
     u_time: Option<glow::UniformLocation>,
     u_resolution: Option<glow::UniformLocation>,
     u_cam_yaw: Option<glow::UniformLocation>,
@@ -517,6 +606,47 @@ struct BgShaderProgram {
     u_cam_dist: Option<glow::UniformLocation>,
     u_cam_pos: Option<glow::UniformLocation>,
     u_y_sign: Option<glow::UniformLocation>,
+    u_cam_vel: Option<glow::UniformLocation>,
+    u_cam_speed: Option<glow::UniformLocation>,
+    u_move_speed: Option<glow::UniformLocation>,
+    u_cam_ang_vel: Option<glow::UniformLocation>,
+    u_cam_dist_vel: Option<glow::UniformLocation>,
+}
+
+/// Smoothed camera motion for this frame, exposed to background shaders.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CamMotion {
+    /// Camera velocity in world units/second.
+    pub vel: Vec3,
+    /// Yaw/pitch rates in radians/second.
+    pub ang_vel: Vec2,
+    /// Zoom (`cam_dist`) rate in units/second.
+    pub dist_vel: f32,
+}
+
+/// Identity of a cached background render. Camera floats are compared with a
+/// small epsilon (see `matches`) so sub-pixel camera settling does not
+/// invalidate the cache every frame.
+struct BgCacheKey {
+    w: i32,
+    h: i32,
+    generation: u64,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    pos: Vec3,
+}
+
+impl BgCacheKey {
+    fn matches(&self, w: i32, h: i32, generation: u64, yaw: f32, pitch: f32, dist: f32, pos: Vec3) -> bool {
+        self.w == w
+            && self.h == h
+            && self.generation == generation
+            && (self.yaw - yaw).abs() <= 1e-5
+            && (self.pitch - pitch).abs() <= 1e-5
+            && (self.dist - dist).abs() <= 1e-4
+            && (self.pos - pos).abs().max_element() <= 1e-4
+    }
 }
 
 pub(crate) struct Gl3dPipeline {
@@ -527,8 +657,20 @@ pub(crate) struct Gl3dPipeline {
     fbo: glow::Framebuffer,
     bg_fbo: glow::Framebuffer,
     bg_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    bg_cache_key: Option<BgCacheKey>,
+    bg_generation: u64,
+    /// Texture id each FBO was last attached to. At full refresh rate we
+    /// re-render every frame; re-attaching identical textures each time
+    /// is pure driver validation overhead, so only attach on change.
+    /// New textures are always allocated while the old one is still
+    /// alive, so a recycled id cannot alias a stale entry here.
+    fbo_attached_tex: Option<u32>,
+    bg_fbo_attached_tex: Option<u32>,
     hud_tex: glow::Texture,
     hud_cached: Option<HudState>,
+    region_tex: glow::Texture,
+    /// `(sel_w, sel_h, dragging, label_w, label_h)` last uploaded to `region_tex`.
+    region_cached: Option<(i32, i32, bool, i32, i32)>,
     u_mvp: Option<glow::UniformLocation>,
     u_flip_v: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
@@ -538,6 +680,8 @@ pub(crate) struct Gl3dPipeline {
     u_hover: Option<glow::UniformLocation>,
     u_time: Option<glow::UniformLocation>,
     u_aspect: Option<glow::UniformLocation>,
+    u_color: Option<glow::UniformLocation>,
+    u_uv_rect: Option<glow::UniformLocation>,
 }
 
 impl Gl3dPipeline {
@@ -615,6 +759,18 @@ impl Gl3dPipeline {
 
         Some(BgShaderProgram {
             program,
+            // A shader that reads u_time changes every frame and can never
+            // be served from the background cache.
+            uses_time: fs_src.contains("u_time"),
+            uses_cam_speed: [
+                "u_cam_vel",
+                "u_cam_speed",
+                "u_move_speed",
+                "u_cam_ang_vel",
+                "u_cam_dist_vel",
+            ]
+            .iter()
+            .any(|name| fs_src.contains(name)),
             u_time: gl.get_uniform_location(program, "u_time"),
             u_resolution: gl.get_uniform_location(program, "u_resolution"),
             u_cam_yaw: gl.get_uniform_location(program, "u_cam_yaw"),
@@ -622,6 +778,11 @@ impl Gl3dPipeline {
             u_cam_dist: gl.get_uniform_location(program, "u_cam_dist"),
             u_cam_pos: gl.get_uniform_location(program, "u_cam_pos"),
             u_y_sign: gl.get_uniform_location(program, "u_y_sign"),
+            u_cam_vel: gl.get_uniform_location(program, "u_cam_vel"),
+            u_cam_speed: gl.get_uniform_location(program, "u_cam_speed"),
+            u_move_speed: gl.get_uniform_location(program, "u_move_speed"),
+            u_cam_ang_vel: gl.get_uniform_location(program, "u_cam_ang_vel"),
+            u_cam_dist_vel: gl.get_uniform_location(program, "u_cam_dist_vel"),
         })
     }
 
@@ -632,6 +793,7 @@ impl Gl3dPipeline {
                     if let Some(old) = self.bg_shader.replace(new_shader) {
                         gl.delete_program(old.program);
                     }
+                    self.bg_generation = self.bg_generation.wrapping_add(1);
                 } else {
                     eprintln!("[dimwm] keeping previous background shader after compile error");
                 }
@@ -639,9 +801,21 @@ impl Gl3dPipeline {
             None => {
                 if let Some(old) = self.bg_shader.take() {
                     gl.delete_program(old.program);
+                    self.bg_generation = self.bg_generation.wrapping_add(1);
+                    // Free the cached background texture; keeping a
+                    // quarter/full-res texture alive with no shader is
+                    // pure VRAM waste.
+                    self.bg_cache = None;
+                    self.bg_cache_key = None;
                 }
             }
         }
+    }
+
+    /// Whether the current background shader animates with time (and thus
+    /// the frame can never be fully static while it is visible).
+    pub fn bg_uses_time(&self) -> bool {
+        self.bg_shader.as_ref().is_some_and(|bg| bg.uses_time)
     }
 
     pub unsafe fn new(gl: &glow::Context, bg_src: Option<&str>) -> Self {
@@ -669,6 +843,8 @@ impl Gl3dPipeline {
         uniform float u_hover;
         uniform float u_time;
         uniform float u_aspect;
+        uniform vec3 u_color;
+        uniform vec4 u_uv_rect;
         out vec4 frag_color;
 
         float sd_round_box(vec2 p, vec2 b, float r) {
@@ -693,15 +869,23 @@ impl Gl3dPipeline {
                 float border_w = mix(0.004, 0.014, glow_strength);
                 float border_band = smoothstep(-border_w - aa, -border_w * 0.35, d) * mask;
 
-                float angle = atan(p.y, p.x);
-                float shimmer = sin(angle * 2.0 + u_time * 2.6) * 0.5 + 0.5;
-                vec3 col_blue = vec3(0.36, 0.81, 0.98);
-                vec3 col_pink = vec3(0.96, 0.66, 0.72);
-                vec3 col_white = vec3(1.0, 0.98, 1.0);
-                vec3 rim_col = mix(col_blue, col_pink, shimmer);
-                rim_col = mix(rim_col, col_white, pow(sin(angle * 3.0 - u_time * 3.4) * 0.5 + 0.5, 3.0) * 0.65);
-
-                vec3 final_rgb = mix(tex_col.rgb, rim_col, border_band * (0.25 + 0.75 * glow_strength));
+                // The animated rim (atan + 3x sin + pow) is only visible in
+                // the thin border band where border_band > 0 (smoothstep is
+                // exactly 0 in the window interior). Skip the transcendentals
+                // everywhere else; output is identical there.
+                float border_mix = border_band * (0.25 + 0.75 * glow_strength);
+                vec3 final_rgb = tex_col.rgb;
+                if (border_mix > 0.0) {
+                    float angle = atan(p.y, p.x);
+                    float shimmer = sin(angle * 2.0 + u_time * 2.6) * 0.5 + 0.5;
+                    vec3 col_blue = vec3(0.36, 0.81, 0.98);
+                    vec3 col_pink = vec3(0.96, 0.66, 0.72);
+                    vec3 col_white = vec3(1.0, 0.98, 1.0);
+                    vec3 rim_col = mix(col_blue, col_pink, shimmer);
+                    float w = sin(angle * 3.0 - u_time * 3.4) * 0.5 + 0.5;
+                    rim_col = mix(rim_col, col_white, w * w * w * 0.65);
+                    final_rgb = mix(tex_col.rgb, rim_col, border_mix);
+                }
                 float final_a = max(tex_col.a, border_band * (0.35 + 0.65 * glow_strength)) * mask * u_alpha;
                 frag_color = vec4(final_rgb, final_a);
             } else if (u_mode == 2) {
@@ -710,7 +894,11 @@ impl Gl3dPipeline {
                 if (d > 1.0) discard;
                 frag_color = d > 0.65 ? vec4(0.1, 0.1, 0.15, 0.95) : vec4(1.0, 0.95, 1.0, 1.0);
             } else if (u_mode == 3) {
-                frag_color = texture(u_tex, v_uv);
+                // u_uv_rect.zw scales the sampled sub-rectangle (xy offset is
+                // always 0); (1,1) samples the whole texture like the HUD.
+                frag_color = texture(u_tex, vec2(v_uv.x * u_uv_rect.z, v_uv.y * u_uv_rect.w));
+            } else if (u_mode == 4) {
+                frag_color = vec4(u_color, u_alpha);
             } else {
                 frag_color = vec4(0.85, 0.25, 0.55, u_alpha);
             }
@@ -805,6 +993,26 @@ impl Gl3dPipeline {
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
 
+        let region_tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(region_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        let empty_label = vec![0u8; (REGION_LABEL_W * REGION_LABEL_H * 4) as usize];
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA as i32,
+            REGION_LABEL_W,
+            REGION_LABEL_H,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&empty_label)),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
         let u_mvp = gl.get_uniform_location(program, "u_mvp");
         let u_flip_v = gl.get_uniform_location(program, "u_flip_v");
         let u_tex = gl.get_uniform_location(program, "u_tex");
@@ -814,6 +1022,8 @@ impl Gl3dPipeline {
         let u_hover = gl.get_uniform_location(program, "u_hover");
         let u_time = gl.get_uniform_location(program, "u_time");
         let u_aspect = gl.get_uniform_location(program, "u_aspect");
+        let u_color = gl.get_uniform_location(program, "u_color");
+        let u_uv_rect = gl.get_uniform_location(program, "u_uv_rect");
 
         let bg_shader = bg_src.and_then(|s| Self::compile_bg_shader(gl, s));
 
@@ -825,8 +1035,14 @@ impl Gl3dPipeline {
             fbo,
             bg_fbo,
             bg_cache: None,
+            bg_cache_key: None,
+            bg_generation: 0,
+            fbo_attached_tex: None,
+            bg_fbo_attached_tex: None,
             hud_tex,
             hud_cached: None,
+            region_tex,
+            region_cached: None,
             u_mvp,
             u_flip_v,
             u_tex,
@@ -836,6 +1052,8 @@ impl Gl3dPipeline {
             u_hover,
             u_time,
             u_aspect,
+            u_color,
+            u_uv_rect,
         }
     }
 
@@ -901,6 +1119,9 @@ impl Gl3dPipeline {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(rgba)),
                 );
+                // UNPACK_ALIGNMENT is global GL state; restore the default
+                // so smithay's own texture uploads are not perturbed.
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             }
 
             gl.use_program(Some(self.program));
@@ -917,7 +1138,189 @@ impl Gl3dPipeline {
             if let Some(ref loc) = self.u_mode {
                 gl.uniform_1_i32(Some(loc), 3);
             }
+            if let Some(ref loc) = self.u_uv_rect {
+                gl.uniform_4_f32_slice(Some(loc), &[0.0, 0.0, 1.0, 1.0]);
+            }
 
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        });
+    }
+
+    /// Region-screenshot selection UI, drawn on the presented frame (after
+    /// `frame.finish()`, like the HUD) so it never appears in the captured
+    /// image, which is read back from the clean offscreen texture.
+    ///
+    /// `rect` is the normalized selection `(x, y, w, h)` in output pixels
+    /// (top-left origin), or a zero-sized rect before the drag starts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_region_overlay(
+        &mut self,
+        renderer: &mut GlowRenderer,
+        rect: (i32, i32, i32, i32),
+        dragging: bool,
+        cursor_pos: (f64, f64),
+        win_size: Size<i32, Physical>,
+        is_tty: bool,
+    ) {
+        if win_size.w <= 0 || win_size.h <= 0 {
+            return;
+        }
+        let (rx, ry, rw, rh) = rect;
+        let has_rect = rw > 0 && rh > 0;
+
+        // Label texture: re-rasterize only when the readout/hint changes.
+        let cache_key = (rw, rh, dragging);
+        let (label_rgba, label_w, label_h) = match self.region_cached {
+            Some((w, h, d, lw, lh)) if (w, h, d) == cache_key => (None, lw, lh),
+            _ => {
+                let (buf, lw, lh) = rasterize_region_label_rgba(dragging, rw, rh);
+                self.region_cached = Some((rw, rh, dragging, lw, lh));
+                (Some(buf), lw, lh)
+            }
+        };
+
+        // Label placement: centered above the selection (below it when the
+        // selection hugs the top edge); the hint pill sits top-center.
+        let (label_cx, label_cy) = if has_rect {
+            let cx = rx + rw / 2;
+            let above = ry - label_h - 10;
+            let cy = if above >= 4 {
+                above + label_h / 2
+            } else {
+                (ry + rh + 10 + label_h / 2).min(win_size.h - label_h / 2 - 4)
+            };
+            (cx.clamp(label_w / 2 + 4, (win_size.w - label_w / 2 - 4).max(label_w / 2 + 4)), cy)
+        } else {
+            (win_size.w / 2, label_h / 2 + 12)
+        };
+
+        // Screen-space quads: (x, y, w, h, rgb, alpha), top-left origin.
+        let dim = [0.02_f32, 0.02, 0.05];
+        let edge = [0.62_f32, 0.90, 0.98];
+        let mut quads: Vec<(f32, f32, f32, f32, [f32; 3], f32)> = Vec::new();
+        if has_rect {
+            // Dim everything outside the selection.
+            quads.push((0.0, 0.0, win_size.w as f32, ry as f32, dim, 0.55));
+            quads.push((0.0, (ry + rh) as f32, win_size.w as f32, (win_size.h - ry - rh) as f32, dim, 0.55));
+            quads.push((0.0, ry as f32, rx as f32, rh as f32, dim, 0.55));
+            quads.push(((rx + rw) as f32, ry as f32, (win_size.w - rx - rw) as f32, rh as f32, dim, 0.55));
+            // 2px selection border.
+            let t = 2.0_f32;
+            quads.push((rx as f32, ry as f32, rw as f32, t, edge, 1.0));
+            quads.push((rx as f32, (ry + rh) as f32 - t, rw as f32, t, edge, 1.0));
+            quads.push((rx as f32, ry as f32, t, rh as f32, edge, 1.0));
+            quads.push(((rx + rw) as f32 - t, ry as f32, t, rh as f32, edge, 1.0));
+            // Corner handles.
+            let s = 10.0_f32;
+            for &(hx, hy) in &[(rx, ry), (rx + rw, ry), (rx, ry + rh), (rx + rw, ry + rh)] {
+                quads.push((hx as f32 - s / 2.0, hy as f32 - s / 2.0, s, s, [0.96, 0.66, 0.72], 1.0));
+            }
+        } else {
+            quads.push((0.0, 0.0, win_size.w as f32, win_size.h as f32, dim, 0.45));
+            // Full-screen crosshair at the cursor before the drag starts.
+            let cx = cursor_pos.0 as f32;
+            let cy = cursor_pos.1 as f32;
+            quads.push((cx - 0.5, 0.0, 1.0, win_size.h as f32, [1.0, 1.0, 1.0], 0.30));
+            quads.push((0.0, cy - 0.5, win_size.w as f32, 1.0, [1.0, 1.0, 1.0], 0.30));
+        }
+
+        let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
+        let flip_v = if is_tty { 0.0_f32 } else { 1.0_f32 };
+        let quad_mvp = |px: f32, py: f32, pw: f32, ph: f32| {
+            let cx = px + pw * 0.5;
+            let cy = py + ph * 0.5;
+            let ndc_x = (2.0 * cx / win_size.w as f32) - 1.0;
+            let ndc_y = y_sign * ((2.0 * cy / win_size.h as f32) - 1.0);
+            let scale = Vec3::new(
+                (pw.max(0.0) / win_size.w as f32) / QUAD_HALF_W,
+                (ph.max(0.0) / win_size.h as f32) / QUAD_HALF_H,
+                1.0,
+            );
+            Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, Vec3::new(ndc_x, ndc_y, 0.0))
+        };
+
+        let _ = renderer.with_context(|gl| unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.viewport(0, 0, win_size.w, win_size.h);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            if let Some(ref loc) = self.u_flip_v {
+                gl.uniform_1_f32(Some(loc), flip_v);
+            }
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 4);
+            }
+            for (px, py, pw, ph, rgb, alpha) in &quads {
+                if *pw <= 0.0 || *ph <= 0.0 {
+                    continue;
+                }
+                if let Some(ref loc) = self.u_mvp {
+                    gl.uniform_matrix_4_f32_slice(Some(loc), false, &quad_mvp(*px, *py, *pw, *ph).to_cols_array());
+                }
+                if let Some(ref loc) = self.u_color {
+                    gl.uniform_3_f32(Some(loc), rgb[0], rgb[1], rgb[2]);
+                }
+                if let Some(ref loc) = self.u_alpha {
+                    gl.uniform_1_f32(Some(loc), *alpha);
+                }
+                gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+            }
+
+            // Size readout / hint pill.
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.region_tex));
+            if let Some(ref rgba) = label_rgba {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    REGION_LABEL_W,
+                    REGION_LABEL_H,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            }
+            if let Some(ref loc) = self.u_mvp {
+                let mvp = quad_mvp(
+                    label_cx as f32 - label_w as f32 * 0.5,
+                    label_cy as f32 - label_h as f32 * 0.5,
+                    label_w as f32,
+                    label_h as f32,
+                );
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &mvp.to_cols_array());
+            }
+            if let Some(ref loc) = self.u_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(ref loc) = self.u_alpha {
+                gl.uniform_1_f32(Some(loc), 1.0);
+            }
+            if let Some(ref loc) = self.u_uv_rect {
+                gl.uniform_4_f32_slice(
+                    Some(loc),
+                    &[
+                        0.0,
+                        0.0,
+                        label_w as f32 / REGION_LABEL_W as f32,
+                        label_h as f32 / REGION_LABEL_H as f32,
+                    ],
+                );
+            }
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
             gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
 
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -943,6 +1346,11 @@ fn render_surface_to_tex2d(
         if closing {
             return Ok(None);
         }
+        if !*dirty {
+            // Clean but never rendered: the surface is known-empty (see the
+            // empty-elements path below). The next commit sets dirty again.
+            return Ok(None);
+        }
     }
 
     let mut elements = render_elements_from_surface_tree::<
@@ -958,6 +1366,15 @@ fn render_surface_to_tex2d(
     );
 
     if elements.is_empty() {
+        // No content to render right now. With no cached texture, clear
+        // dirty so this does not rebuild the surface tree every frame
+        // (the next commit sets dirty again). With a cached texture the
+        // surface had content before: keep dirty so we keep noticing
+        // when content returns instead of resurrecting the stale texture
+        // via the clean-cache path above.
+        if cache.is_none() {
+            *dirty = false;
+        }
         return Ok(None);
     }
 
@@ -973,6 +1390,9 @@ fn render_surface_to_tex2d(
         max_y = max_y.max(g.loc.y + g.size.h);
     }
     if min_x > max_x || min_y > max_y {
+        if cache.is_none() {
+            *dirty = false;
+        }
         return Ok(None);
     }
 
@@ -1064,11 +1484,10 @@ struct DrawCall {
 
 pub(crate) fn read_fbo_rgba(
     renderer: &mut GlowRenderer,
-    pipeline: &Gl3dPipeline,
+    pipeline: &mut Gl3dPipeline,
     target_tex_id: u32,
     w: i32,
     h: i32,
-    flip_vertical: bool,
 ) -> Option<Vec<u8>> {
     if w <= 0 || h <= 0 {
         return None;
@@ -1086,6 +1505,7 @@ pub(crate) fn read_fbo_rgba(
             Some(native_target),
             0,
         );
+        pipeline.fbo_attached_tex = Some(target_tex_id);
         gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
         gl.read_pixels(
             0,
@@ -1096,6 +1516,8 @@ pub(crate) fn read_fbo_rgba(
             glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(Some(&mut raw)),
         );
+        // PACK_ALIGNMENT is global GL state; restore the default.
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     });
 
@@ -1103,51 +1525,138 @@ pub(crate) fn read_fbo_rgba(
         return None;
     }
 
-    if flip_vertical {
-        let mut flipped = vec![0u8; raw.len()];
-        for y in 0..h as usize {
-            let src_off = (h as usize - 1 - y) * row_bytes;
-            let dst_off = y * row_bytes;
-            flipped[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&raw[src_off..src_off + row_bytes]);
-        }
-        Some(flipped)
-    } else {
-        Some(raw)
-    }
+    // No axis flip: smithay renders the offscreen texture in display
+    // order, so glReadPixels rows/columns already match the presented
+    // frame on both backends. (The vertical flip previously applied on
+    // the winit path left winit screenshots/recordings upside-down.)
+    Some(raw)
 }
 
-pub(crate) fn save_screenshot_and_copy(rgba: Vec<u8>, w: u32, h: u32, socket_name: &str) {
+pub(crate) fn read_fbo_rgba_region(
+    renderer: &mut GlowRenderer,
+    pipeline: &mut Gl3dPipeline,
+    target_tex_id: u32,
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let native_target = glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id)?);
+    let row_bytes = (w * 4) as usize;
+    let mut raw = vec![0u8; row_bytes * h as usize];
+
+    let res = renderer.with_context(|gl| unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(native_target),
+            0,
+        );
+        pipeline.fbo_attached_tex = Some(target_tex_id);
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            x,
+            y,
+            w,
+            h,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut raw)),
+        );
+        // PACK_ALIGNMENT is global GL state; restore the default.
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    });
+
+    if res.is_err() {
+        return None;
+    }
+
+    // No axis flip: smithay renders the offscreen texture in display
+    // order, so glReadPixels rows/columns already match the presented
+    // frame on both backends. (The vertical flip previously applied on
+    // the winit path left winit screenshots/recordings upside-down.)
+    Some(raw)
+}
+
+/// Conservative quad-vs-frustum test in clip space. Samples the quad's
+/// corners, edge midpoints and center against an frustum expanded by 25%
+/// (so an edge just clipping the screen edge still counts as visible).
+/// A window failing this is fully behind the camera or off-screen and
+/// rasterizing it (or re-rendering its surface texture) would be invisible.
+pub(crate) fn quad_visible(mvp: Mat4) -> bool {
+    let hw = QUAD_HALF_W;
+    let hh = QUAD_HALF_H;
+    let pts: [(f32, f32); 9] = [
+        (0.0, 0.0),
+        (-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh),
+        (0.0, -hh), (hw, 0.0), (0.0, hh), (-hw, 0.0),
+    ];
+    for &(x, y) in &pts {
+        let clip = mvp * Vec3::new(x, y, 0.0).extend(1.0);
+        if clip.w > 0.05 {
+            let nx = clip.x / clip.w;
+            let ny = clip.y / clip.w;
+            let nz = clip.z / clip.w;
+            if nx.abs() <= 1.25 && ny.abs() <= 1.25 && nz.abs() <= 1.25 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn save_screenshot_and_copy(rgba: Vec<u8>, w: u32, h: u32, socket_name: &str) -> String {
     let socket_name = socket_name.to_owned();
+    let ts = next_output_stamp();
+    let filename = format!("dimwm_{ts}.png");
+    let thread_filename = filename.clone();
     thread::spawn(move || {
         let pic_dir = std::env::var("HOME")
             .map(|home| PathBuf::from(home).join("Pictures"))
             .unwrap_or_else(|_| PathBuf::from("/tmp"));
         let _ = fs::create_dir_all(&pic_dir);
 
-        let ts = next_output_stamp();
-        let path = pic_dir.join(format!("dimwm_{ts}.png"));
+        let path = pic_dir.join(&thread_filename);
 
         if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
-            if img.save(&path).is_ok() {
+            // Encode once in memory and reuse the bytes for both the file
+            // and wl-copy, instead of writing the PNG then re-reading the
+            // whole file back into RAM.
+            let mut png_bytes = Vec::new();
+            let encoded = {
+                use image::ImageEncoder;
+                let mut cursor = std::io::Cursor::new(&mut png_bytes);
+                image::codecs::png::PngEncoder::new(&mut cursor).write_image(
+                    img.as_raw(),
+                    w,
+                    h,
+                    image::ExtendedColorType::Rgba8,
+                )
+            };
+            if encoded.is_ok() && fs::write(&path, &png_bytes).is_ok() {
                 println!("[dimwm] screenshot saved: {}", path.display());
-                if let Ok(png_bytes) = fs::read(&path) {
-                    if let Ok(mut child) = Command::new("wl-copy")
-                        .arg("-t")
-                        .arg("image/png")
-                        .env("WAYLAND_DISPLAY", &socket_name)
-                        .stdin(Stdio::piped())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&png_bytes);
-                        }
-                        let _ = child.wait();
+                if let Ok(mut child) = Command::new("wl-copy")
+                    .arg("-t")
+                    .arg("image/png")
+                    .env("WAYLAND_DISPLAY", &socket_name)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&png_bytes);
                     }
+                    let _ = child.wait();
                 }
             }
         }
     });
+    filename
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1164,25 +1673,48 @@ pub(crate) fn render_3d_offscreen(
     cam_yaw: f32,
     cam_pitch: f32,
     cam_dist: f32,
+    cam_motion: CamMotion,
     bg_color: [f32; 3],
+    bg_shader_scale: f32,
     elapsed_secs: f32,
     cursor_pos: (f64, f64),
     is_tty: bool,
+    draw_cursor: bool,
     win_size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let buf_size: Size<i32, BufferCoord> = (win_size.w, win_size.h).into();
-    let mut draw_calls = Vec::new();
+    let mut draw_calls = Vec::with_capacity(windows.len() + popups.len() + layers.len());
 
     for win in windows.iter_mut() {
+        let alpha = win.alpha();
+        let (world_pos, rot, scale) = win.transform_parts(cam_dist, elapsed_secs);
+        let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
+        let mvp = vp * model;
+
+        // Fully transparent or off-screen/behind-camera windows rasterize
+        // to nothing. Skip both the surface-texture render and the draw;
+        // `dirty` is deliberately left set so the texture is rendered on
+        // the first frame the window becomes visible again.
+        if alpha <= 0.003 || !quad_visible(mvp) {
+            continue;
+        }
+
         let surf = win.surface.wl_surface().clone();
-        let tex_info = render_surface_to_tex2d(
+        // A single surface failing to render must not kill the compositor.
+        let tex_info = match render_surface_to_tex2d(
             renderer,
             &surf,
             &mut win.offscreen,
             &mut win.tex_origin,
             &mut win.dirty,
             win.closing,
-        )?;
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::warn!(?err, "failed to render window surface texture");
+                None
+            }
+        };
         let tex_id = if let Some((id, sz, _orig)) = tex_info {
             win.tex_logical_size = (sz.w as f64, sz.h as f64);
             Some(id)
@@ -1190,33 +1722,65 @@ pub(crate) fn render_3d_offscreen(
             None
         };
 
-        let (world_pos, rot, scale) = win.transform_parts(cam_dist, elapsed_secs);
-        let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
         draw_calls.push(DrawCall {
             sort_depth: (world_pos - cam_pos).length(),
             tex_id: tex_id.and_then(std::num::NonZeroU32::new),
-            mvp: vp * model,
-            alpha: win.alpha(),
+            mvp,
+            alpha,
             focus: win.focus_anim,
             hover: win.hover_anim,
             aspect: win.aspect(),
         });
     }
 
-    for popup in popups.iter_mut() {
-        let surf = popup.surface.wl_surface().clone();
-        if let Some((_id, sz, _orig)) = render_surface_to_tex2d(
+    for p_idx in 0..popups.len() {
+        // Skip re-rendering the surface texture of a popup that is fully
+        // transparent or off-screen (`dirty` stays set for when it returns).
+        // A never-rendered (or currently content-less, `visible == false`)
+        // popup has no usable model yet, so it always renders to
+        // establish `visible`/size; culling it would stick it invisible.
+        if popups[p_idx].offscreen.is_some() && popups[p_idx].visible {
+            let culled = match compute_popup_model(
+                p_idx,
+                popups,
+                windows,
+                layers,
+                focused_idx,
+                cam_pos,
+                cam_yaw,
+                cam_pitch,
+                cam_dist,
+                elapsed_secs,
+            ) {
+                Some((model, _, _)) => {
+                    popups[p_idx].spawn_t.clamp(0.0, 1.0) <= 0.003 || !quad_visible(vp * model)
+                }
+                None => true,
+            };
+            if culled {
+                continue;
+            }
+        }
+        let surf = popups[p_idx].surface.wl_surface().clone();
+        let rendered = match render_surface_to_tex2d(
             renderer,
             &surf,
-            &mut popup.offscreen,
-            &mut popup.tex_origin,
-            &mut popup.dirty,
+            &mut popups[p_idx].offscreen,
+            &mut popups[p_idx].tex_origin,
+            &mut popups[p_idx].dirty,
             false,
-        )? {
-            popup.tex_logical_size = (sz.w as f64, sz.h as f64);
-            popup.visible = true;
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::warn!(?err, "failed to render popup surface texture");
+                None
+            }
+        };
+        if let Some((_id, sz, _orig)) = rendered {
+            popups[p_idx].tex_logical_size = (sz.w as f64, sz.h as f64);
+            popups[p_idx].visible = true;
         } else {
-            popup.visible = false;
+            popups[p_idx].visible = false;
         }
     }
 
@@ -1237,11 +1801,16 @@ pub(crate) fn render_3d_offscreen(
             cam_dist,
             elapsed_secs,
         ) {
+            let alpha = popups[p_idx].spawn_t.clamp(0.0, 1.0);
+            let mvp = vp * model;
+            if alpha <= 0.003 || !quad_visible(mvp) {
+                continue;
+            }
             draw_calls.push(DrawCall {
                 sort_depth: depth,
                 tex_id: std::num::NonZeroU32::new(tex_id),
-                mvp: vp * model,
-                alpha: popups[p_idx].spawn_t.clamp(0.0, 1.0),
+                mvp,
+                alpha,
                 focus: 1.0,
                 hover: 0.0,
                 aspect,
@@ -1249,22 +1818,36 @@ pub(crate) fn render_3d_offscreen(
         }
     }
 
-    draw_calls.sort_by(|a, b| {
-        b.sort_depth
-            .partial_cmp(&a.sort_depth)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    draw_calls.sort_by(|a, b| b.sort_depth.total_cmp(&a.sort_depth));
 
     for (i, layer) in layers.iter_mut().enumerate() {
+        let alpha = layer.spawn_t.clamp(0.0, 1.0);
+        if alpha <= 0.003 {
+            continue;
+        }
+        // Layers are camera-facing HUD quads, so this only culls the
+        // (rare) case of a degenerate/off-screen stack position; the
+        // model uses last frame's scale, which the 25% frustum margin
+        // in quad_visible absorbs.
+        if !quad_visible(vp * layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i)) {
+            continue;
+        }
         let surf = layer.surface.wl_surface().clone();
-        if let Some((id, sz, _orig)) = render_surface_to_tex2d(
+        let rendered = match render_surface_to_tex2d(
             renderer,
             &surf,
             &mut layer.offscreen,
             &mut layer.tex_origin,
             &mut layer.dirty,
             false,
-        )? {
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::warn!(?err, "failed to render layer surface texture");
+                None
+            }
+        };
+        if let Some((id, sz, _orig)) = rendered {
             layer.tex_logical_size = (sz.w as f64, sz.h as f64);
             layer.update_size(sz.w, sz.h);
             let model = layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i);
@@ -1272,7 +1855,7 @@ pub(crate) fn render_3d_offscreen(
                 sort_depth: 1.5,
                 tex_id: std::num::NonZeroU32::new(id),
                 mvp: vp * model,
-                alpha: layer.spawn_t.clamp(0.0, 1.0),
+                alpha,
                 focus: 1.0,
                 hover: 0.0,
                 aspect: layer.aspect(),
@@ -1285,13 +1868,21 @@ pub(crate) fn render_3d_offscreen(
         *offscreen_tex = Some((buf_size, tex));
     }
 
-    let bg_buf_size: Size<i32, BufferCoord> =
-        ((win_size.w / 4).max(1), (win_size.h / 4).max(1)).into();
-    if pipeline.bg_cache.as_ref().map(|(s, _)| *s) != Some(bg_buf_size) {
-        let tex = renderer.create_buffer(Fourcc::Abgr8888, bg_buf_size)?;
-        pipeline.bg_cache = Some((bg_buf_size, tex));
-    }
-    let Some(bg_tex_id) = pipeline.bg_cache.as_ref().map(|(_, t)| t.tex_id()) else { return Ok(()); };
+    // Truncation (not rounding) keeps the default 0.25 scale bit-identical
+    // to the historical integer `w / 4`.
+    let bg_w = ((win_size.w as f32 * bg_shader_scale) as i32).max(1);
+    let bg_h = ((win_size.h as f32 * bg_shader_scale) as i32).max(1);
+    let bg_buf_size: Size<i32, BufferCoord> = (bg_w, bg_h).into();
+    // Only allocate the background texture when a shader actually uses it.
+    let bg_tex_id = if pipeline.bg_shader.is_some() {
+        if pipeline.bg_cache.as_ref().map(|(s, _)| *s) != Some(bg_buf_size) {
+            let tex = renderer.create_buffer(Fourcc::Abgr8888, bg_buf_size)?;
+            pipeline.bg_cache = Some((bg_buf_size, tex));
+        }
+        pipeline.bg_cache.as_ref().map(|(_, t)| t.tex_id())
+    } else {
+        None
+    };
 
     let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
     let flip_v = if is_tty { 1.0_f32 } else { 0.0_f32 };
@@ -1312,6 +1903,37 @@ pub(crate) fn render_3d_offscreen(
 
     let Some(target_tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) else { return Ok(()); };
 
+    // A background shader that does not read u_time produces identical
+    // output until the camera, size or shader itself changes; cache its
+    // quarter-res render and only re-blit it (the expensive fbm/noise
+    // fragment pass is skipped). Time-based shaders always redraw.
+    let bg_needs_draw = match pipeline.bg_shader {
+        Some(ref bg) if bg.uses_time || bg.uses_cam_speed => true,
+        Some(_) => !pipeline.bg_cache_key.as_ref().is_some_and(|k| {
+            k.matches(
+                bg_buf_size.w,
+                bg_buf_size.h,
+                pipeline.bg_generation,
+                cam_yaw,
+                cam_pitch,
+                cam_dist,
+                cam_pos,
+            )
+        }),
+        None => false,
+    };
+    if bg_needs_draw {
+        pipeline.bg_cache_key = Some(BgCacheKey {
+            w: bg_buf_size.w,
+            h: bg_buf_size.h,
+            generation: pipeline.bg_generation,
+            yaw: cam_yaw,
+            pitch: cam_pitch,
+            dist: cam_dist,
+            pos: cam_pos,
+        });
+    }
+
     renderer.with_context(|gl| unsafe {
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::CULL_FACE);
@@ -1319,26 +1941,33 @@ pub(crate) fn render_3d_offscreen(
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
         let Some(nz_target) = std::num::NonZeroU32::new(target_tex_id) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };
-        let native_target = glow::NativeTexture(nz_target);
-        gl.framebuffer_texture_2d(
-            glow::FRAMEBUFFER,
-            glow::COLOR_ATTACHMENT0,
-            glow::TEXTURE_2D,
-            Some(native_target),
-            0,
-        );
-
-        if let Some(ref bg) = pipeline.bg_shader {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.bg_fbo));
-            let Some(nz_bg) = std::num::NonZeroU32::new(bg_tex_id) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };
-            let native_bg = glow::NativeTexture(nz_bg);
+        if pipeline.fbo_attached_tex != Some(target_tex_id) {
+            let native_target = glow::NativeTexture(nz_target);
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
                 glow::TEXTURE_2D,
-                Some(native_bg),
+                Some(native_target),
                 0,
             );
+            pipeline.fbo_attached_tex = Some(target_tex_id);
+        }
+
+        if let Some(ref bg) = pipeline.bg_shader {
+            if bg_needs_draw {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.bg_fbo));
+            let Some(nz_bg) = bg_tex_id.and_then(std::num::NonZeroU32::new) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };
+            if pipeline.bg_fbo_attached_tex != bg_tex_id {
+                let native_bg = glow::NativeTexture(nz_bg);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(native_bg),
+                    0,
+                );
+                pipeline.bg_fbo_attached_tex = bg_tex_id;
+            }
             gl.viewport(0, 0, bg_buf_size.w, bg_buf_size.h);
             gl.disable(glow::BLEND);
 
@@ -1365,8 +1994,24 @@ pub(crate) fn render_3d_offscreen(
             if let Some(ref loc) = bg.u_y_sign {
                 gl.uniform_1_f32(Some(loc), y_sign);
             }
+            if let Some(ref loc) = bg.u_cam_vel {
+                gl.uniform_3_f32(Some(loc), cam_motion.vel.x, cam_motion.vel.y, cam_motion.vel.z);
+            }
+            if let Some(ref loc) = bg.u_cam_speed {
+                gl.uniform_1_f32(Some(loc), cam_motion.vel.length());
+            }
+            if let Some(ref loc) = bg.u_move_speed {
+                gl.uniform_1_f32(Some(loc), cam_motion.vel.length());
+            }
+            if let Some(ref loc) = bg.u_cam_ang_vel {
+                gl.uniform_2_f32(Some(loc), cam_motion.ang_vel.x, cam_motion.ang_vel.y);
+            }
+            if let Some(ref loc) = bg.u_cam_dist_vel {
+                gl.uniform_1_f32(Some(loc), cam_motion.dist_vel);
+            }
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
+            }
 
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(pipeline.bg_fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pipeline.fbo));
@@ -1436,7 +2081,7 @@ pub(crate) fn render_3d_offscreen(
             gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
         }
 
-        if is_tty {
+        if is_tty && draw_cursor {
             if let Some(ref loc) = pipeline.u_mvp {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &cursor_mvp.to_cols_array());
             }
@@ -1450,13 +2095,9 @@ pub(crate) fn render_3d_offscreen(
         gl.bind_vertex_array(None);
         gl.use_program(None);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        for _ in 0..8 {
-            let err = gl.get_error();
-            if err == glow::NO_ERROR {
-                break;
-            }
-            tracing::warn!(%err, "OpenGL error after 3D offscreen pass");
-        }
+        // Deliberately no glGetError polling here: on many drivers a
+        // synchronous error query stalls the pipeline until the GPU
+        // drains, which was a significant per-frame cost at high fps.
     })?;
 
     Ok(())
