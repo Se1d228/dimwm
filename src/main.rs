@@ -1,5 +1,6 @@
 mod config;
 mod render;
+mod ring;
 mod scene;
 mod state;
 
@@ -258,6 +259,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         initial_mode,
         refresh_hz,
     );
+    state.start_autostart();
 
     println!(
         "dimwm started ({}, {}x{} @ {}Hz)! WAYLAND_DISPLAY={}",
@@ -314,6 +316,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_render_counts: (usize, usize, usize) = (usize::MAX, usize::MAX, usize::MAX);
     let mut last_render_hud: Option<HudState> = None;
     let mut last_render_bg: [f32; 3] = [f32::NAN; 3];
+    let mut last_render_ring_open = false;
+    let mut last_render_ring_serial = 0_u64;
+    let mut last_render_region_active = false;
 
     // Camera-motion tracking for the background shader API (u_cam_vel /
     // u_cam_speed / u_cam_ang_vel / u_cam_dist_vel). Raw per-frame deltas
@@ -470,6 +475,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         state.auto_focus_visible();
+        let ring_serial = state.ring_menu.sync(
+            &state.windows,
+            state.focused_idx,
+            state.cursor_pos,
+            state.backend.size(),
+        );
 
         let mut loop_idle = false;
         let win_size = state.backend.size();
@@ -558,7 +569,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || (state.windows.len(), state.layers.len(), state.popups.len())
                     != last_render_counts
                 || hud_state != last_render_hud
-                || bg != last_render_bg;
+                || bg != last_render_bg
+                || state.ring_menu.open != last_render_ring_open
+                || (state.ring_menu.open && ring_serial != last_render_ring_serial)
+                || state.region_screenshot_active != last_render_region_active;
             if !scene_changed {
                 'scene_scan: {
                     for (i, win) in state.windows.iter().enumerate() {
@@ -687,15 +701,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                         }
+                        {
+                            let cursor_pos = state.cursor_pos;
+                            let ring_open = state.ring_menu.open;
+                            let ring_view = state.ring_menu.view.as_ref();
+                            let _ = frame.with_context(|gl| {
+                                if let Some(ref hud) = hud_state {
+                                    pipeline.render_hud(gl, hud, win_size, false);
+                                }
+                                if ring_open {
+                                    if let Some(view) = ring_view {
+                                        pipeline.render_ring_menu(
+                                            gl,
+                                            ring_serial,
+                                            view,
+                                            win_size,
+                                            false,
+                                            cursor_pos,
+                                        );
+                                    }
+                                }
+                                if let Some((rect, dragging, cursor)) = region_overlay {
+                                    pipeline.render_region_overlay(
+                                        gl, rect, dragging, cursor, win_size, false,
+                                    );
+                                }
+                            });
+                        }
                         let _ = frame.finish()?;
-                        if let Some(ref hud) = hud_state {
-                            pipeline.render_hud(renderer, hud, win_size, false);
-                        }
-                        if let Some((rect, dragging, cursor)) = region_overlay {
-                            pipeline.render_region_overlay(
-                                renderer, rect, dragging, cursor, win_size, false,
-                            );
-                        }
                     }
                     winit_backend.submit(None)?;
                     presented = true;
@@ -726,9 +759,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             elapsed_secs,
                             state.cursor_pos,
                             true,
-                            // The selection UI's crosshair replaces the
-                            // composited cursor, keeping it out of captures.
-                            !state.region_screenshot_active,
+                            // Selection/ring overlays draw their own cursor on
+                            // top (and keep it out of captures).
+                            !state.region_screenshot_active && !state.ring_menu.open,
                             win_size,
                         )?;
 
@@ -750,15 +783,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                                 }
+                                {
+                                    let cursor_pos = state.cursor_pos;
+                                    let ring_open = state.ring_menu.open;
+                                    let ring_view = state.ring_menu.view.as_ref();
+                                    let _ = frame.with_context(|gl| {
+                                        if let Some(ref hud) = hud_state {
+                                            pipeline.render_hud(gl, hud, win_size, true);
+                                        }
+                                        if ring_open {
+                                            if let Some(view) = ring_view {
+                                                pipeline.render_ring_menu(
+                                                    gl,
+                                                    ring_serial,
+                                                    view,
+                                                    win_size,
+                                                    true,
+                                                    cursor_pos,
+                                                );
+                                            }
+                                        }
+                                        if let Some((rect, dragging, cursor)) = region_overlay {
+                                            pipeline.render_region_overlay(
+                                                gl, rect, dragging, cursor, win_size, true,
+                                            );
+                                        }
+                                    });
+                                }
                                 let _ = frame.finish()?;
-                                if let Some(ref hud) = hud_state {
-                                    pipeline.render_hud(renderer, hud, win_size, true);
-                                }
-                                if let Some((rect, dragging, cursor)) = region_overlay {
-                                    pipeline.render_region_overlay(
-                                        renderer, rect, dragging, cursor, win_size, true,
-                                    );
-                                }
                             }
                             if surface.queue_buffer(None, None, ()).is_ok() {
                                 *waiting_for_vblank = true;
@@ -782,6 +834,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 last_render_hud.clone_from(&hud_state);
                 last_render_bg = bg;
+                last_render_ring_open = state.ring_menu.open;
+                last_render_ring_serial = if state.ring_menu.open { ring_serial } else { 0 };
+                last_render_region_active = state.region_screenshot_active;
             }
 
             if state.screenshot_requested {

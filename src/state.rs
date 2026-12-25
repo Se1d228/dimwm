@@ -68,6 +68,7 @@ use smithay::{
 
 use crate::{
     config::{normalize_sym, Action, Config, ModMask, MouseAction, MouseButton},
+    ring::{self, RingHit, RingMenu},
     scene::{
         compute_popup_model, compute_view_proj, dir_from_yaw_pitch, raycast_quad, Layer3D,
         Popup3D, Saved3DState, Window3D, FOV_Y_DEG, QUAD_HALF_H, QUAD_HALF_W,
@@ -200,6 +201,7 @@ pub(crate) struct State {
     pub last_winit_pos: Option<(f64, f64)>,
     pub running: bool,
     pub start_time: Instant,
+    pub ring_menu: RingMenu,
 }
 
 impl State {
@@ -322,6 +324,13 @@ impl State {
             last_winit_pos: None,
             running: true,
             start_time: Instant::now(),
+            ring_menu: RingMenu::new(),
+        }
+    }
+
+    pub fn start_autostart(&self) {
+        for cmd in &self.config.autostart {
+            ring::spawn_shell(cmd, &self.socket_name);
         }
     }
 
@@ -936,6 +945,12 @@ impl State {
                     }
                 }
             }
+            Action::RingMenu => {
+                if self.region_screenshot_active {
+                    self.cancel_region_screenshot();
+                }
+                self.ring_menu.toggle();
+            }
             Action::Exit => {
                 self.running = false;
             }
@@ -1261,6 +1276,153 @@ impl State {
         }
     }
 
+    fn focus_window_index(&mut self, idx: usize) {
+        if idx >= self.windows.len() {
+            return;
+        }
+        self.focused_idx = idx;
+        let cam_pos = self.cam_pos;
+        let to_win = self.windows[idx].pos - cam_pos;
+        if to_win.length_squared() > 0.001 {
+            let dir = to_win.normalize();
+            self.target_yaw = dir.x.atan2(-dir.z);
+            self.target_pitch = dir.y.clamp(-0.98, 0.98).asin().clamp(-1.25, 1.25);
+        }
+        self.update_focus();
+    }
+
+    fn handle_ring_button(&mut self, code: u32, state: ButtonState) {
+        if state == ButtonState::Pressed {
+            self.swallowed_buttons.insert(code);
+            let left = code == 0x110;
+            let right = code == 0x111;
+            let middle = code == 0x112;
+            let win_size = self.backend.size();
+            let hit = if left || right || middle {
+                self.ring_menu.hit_test(self.cursor_pos, win_size)
+            } else {
+                None
+            };
+            if right {
+                if let Some(RingHit::Ring1(idx)) = hit {
+                    if self.ring_menu.tray_service_for(idx).is_some() {
+                        self.ring_menu.send_tray_click(&RingHit::Ring1(idx), true, self.cursor_pos);
+                        return;
+                    }
+                }
+                if self.ring_menu.app_menu_open {
+                    self.ring_menu.set_app_menu_open(false);
+                } else {
+                    self.ring_menu.close();
+                }
+                return;
+            }
+            if !(left || middle) {
+                return;
+            }
+            let Some(hit) = hit else {
+                if self.ring_menu.app_menu_open {
+                    self.ring_menu.set_app_menu_open(false);
+                } else {
+                    self.ring_menu.close();
+                }
+                return;
+            };
+            match hit {
+                RingHit::Center => {
+                    if left {
+                        self.ring_menu.toggle_app_menu();
+                    }
+                }
+                RingHit::Ring1(idx) => {
+                    let (kind, title) = {
+                        let Some(view) = self.ring_menu.view.as_ref() else { return };
+                        let Some(entry) = view.ring1.get(idx) else { return };
+                        (entry.kind.clone(), entry.title.clone())
+                    };
+                    match kind {
+                        ring::Ring1Kind::Tray { .. } => {
+                            if left || right {
+                                self.ring_menu.send_tray_click(&hit, right, self.cursor_pos);
+                                if left {
+                                    self.ring_menu.close();
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Network => {
+                            if left {
+                                ring::trigger_network_editor(&self.socket_name);
+                                self.ring_menu.close();
+                            }
+                        }
+                        ring::Ring1Kind::Audio => {
+                            if left {
+                                ring::trigger_audio_toggle(&self.socket_name);
+                                let _ = title;
+                            }
+                        }
+                        ring::Ring1Kind::Battery => {}
+                    }
+                }
+                RingHit::Ring2(idx) => {
+                    let window_idx = self
+                        .ring_menu
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.ring2.get(idx))
+                        .map(|e| e.window_idx);
+                    if let Some(win_idx) = window_idx {
+                        if left {
+                            self.focus_window_index(win_idx);
+                            self.ring_menu.close();
+                        } else if middle {
+                            if let Some(win) = self.windows.get_mut(win_idx) {
+                                win.surface.send_close();
+                                win.start_closing();
+                            }
+                            self.update_focus();
+                            self.ring_menu.mark_dirty();
+                        }
+                    }
+                }
+                RingHit::AppEntry(idx) => {
+                    if left {
+                        let app_index = self
+                            .ring_menu
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.app_entries.get(idx))
+                            .map(|e| e.app_index);
+                        if let Some(app_idx) = app_index {
+                            if let Some(entry) = self.ring_menu.apps.get(app_idx).cloned() {
+                                ring::launch_desktop(&entry, &self.socket_name);
+                            }
+                        }
+                        self.ring_menu.close();
+                    }
+                }
+                RingHit::AppPrev => {
+                    if left {
+                        self.ring_menu.change_page(-1);
+                    }
+                }
+                RingHit::AppNext => {
+                    if left {
+                        self.ring_menu.change_page(1);
+                    }
+                }
+                RingHit::Panel => {
+                    if left && self.ring_menu.app_menu_open {
+                        self.ring_menu.set_app_menu_open(false);
+                    }
+                }
+            }
+        } else {
+            self.swallowed_buttons.remove(&code);
+            self.held_buttons.remove(&code);
+        }
+    }
+
     pub fn handle_input<I: smithay::backend::input::InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::PointerMotion { event } => {
@@ -1276,6 +1438,15 @@ impl State {
         }
         if self.region_screenshot_dragging {
             self.region_screenshot_end = self.cursor_pos;
+        }
+        return;
+    }
+    if self.ring_menu.open {
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 =
+                (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 =
+                (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
         }
         return;
     }
@@ -1303,6 +1474,14 @@ InputEvent::PointerMotionAbsolute { event } => {
         }
         if self.region_screenshot_dragging {
             self.region_screenshot_end = self.cursor_pos;
+        }
+        return;
+    }
+    if self.ring_menu.open {
+        let size = self.backend.size();
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
         }
         return;
     }
@@ -1345,6 +1524,11 @@ InputEvent::PointerMotionAbsolute { event } => {
                     }
                 }
             }
+            return;
+        }
+
+        if self.ring_menu.open {
+            self.handle_ring_button(code, state);
             return;
         }
 
@@ -1462,6 +1646,19 @@ InputEvent::PointerMotionAbsolute { event } => {
                     // No scroll-zooming the scene behind the selection UI.
                     return;
                 }
+                if self.ring_menu.open {
+                    let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
+                        (v120 as f32) / 120.0
+                    } else if let Some(v) = event.amount(Axis::Vertical) {
+                        (v as f32) / 15.0
+                    } else {
+                        0.0
+                    };
+                    if scroll_steps.abs() > 1e-4 {
+                        self.ring_menu.scroll_apps(if scroll_steps > 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
                 if self.win_pressed {
                     let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
                         -(v120 as f32) / 120.0
@@ -1567,6 +1764,37 @@ InputEvent::PointerMotionAbsolute { event } => {
                             }
 
                             state.sync_grab_state();
+
+                            if state.ring_menu.open {
+                                if key_state == KeyState::Pressed {
+                                    let raw = sym.raw();
+                                    if let Some(bind) = state
+                                        .config
+                                        .binds
+                                        .iter()
+                                        .find(|b| {
+                                            b.action == Action::RingMenu
+                                                && b.mods == cur_mods
+                                                && b.keysym == sym
+                                        })
+                                    {
+                                        triggered_action = Some(bind.action.clone());
+                                        return FilterResult::Intercept(());
+                                    }
+                                    if sym == Keysym::Escape {
+                                        if state.ring_menu.app_menu_open {
+                                            state.ring_menu.set_app_menu_open(false);
+                                        } else {
+                                            state.ring_menu.close();
+                                        }
+                                    } else if raw == 0xff56 {
+                                        state.ring_menu.change_page(1);
+                                    } else if raw == 0xff55 {
+                                        state.ring_menu.change_page(-1);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
 
                             if key_state == KeyState::Pressed {
                                 let raw = sym.raw();

@@ -29,6 +29,7 @@ use smithay::{
     utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
+use crate::ring::{self, RingView, CANVAS as RING_CANVAS};
 use crate::scene::{
     compute_popup_model, Layer3D, Popup3D, Window3D, QUAD_HALF_H, QUAD_HALF_W,
 };
@@ -232,7 +233,7 @@ impl Drop for ScreenRecorder {
     }
 }
 
-fn glyph_8x8(ch: char) -> [u8; 8] {
+pub(crate) fn glyph_8x8(ch: char) -> [u8; 8] {
     match ch {
         '0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
         '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
@@ -668,6 +669,9 @@ pub(crate) struct Gl3dPipeline {
     bg_fbo_attached_tex: Option<u32>,
     hud_tex: glow::Texture,
     hud_cached: Option<HudState>,
+    ring_tex: glow::Texture,
+    ring_cached_serial: Option<u64>,
+    ring_uploaded_used: i32,
     region_tex: glow::Texture,
     /// `(sel_w, sel_h, dragging, label_w, label_h)` last uploaded to `region_tex`.
     region_cached: Option<(i32, i32, bool, i32, i32)>,
@@ -993,6 +997,26 @@ impl Gl3dPipeline {
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
 
+        let ring_tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(ring_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        let ring_empty = vec![0u8; (RING_CANVAS * RING_CANVAS * 4) as usize];
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA as i32,
+            RING_CANVAS,
+            RING_CANVAS,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&ring_empty)),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
         let region_tex = gl.create_texture().unwrap();
         gl.bind_texture(glow::TEXTURE_2D, Some(region_tex));
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -1041,6 +1065,9 @@ impl Gl3dPipeline {
             bg_fbo_attached_tex: None,
             hud_tex,
             hud_cached: None,
+            ring_tex,
+            ring_cached_serial: None,
+            ring_uploaded_used: 0,
             region_tex,
             region_cached: None,
             u_mvp,
@@ -1059,7 +1086,7 @@ impl Gl3dPipeline {
 
     pub fn render_hud(
         &mut self,
-        renderer: &mut GlowRenderer,
+        gl: &glow::Context,
         hud_state: &HudState,
         win_size: Size<i32, Physical>,
         is_tty: bool,
@@ -1095,7 +1122,7 @@ impl Gl3dPipeline {
             Vec3::new(ndc_x, ndc_y, 0.0),
         );
 
-        let _ = renderer.with_context(|gl| unsafe {
+        unsafe {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DEPTH_TEST);
@@ -1147,19 +1174,20 @@ impl Gl3dPipeline {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
-        });
+        }
     }
 
-    /// Region-screenshot selection UI, drawn on the presented frame (after
-    /// `frame.finish()`, like the HUD) so it never appears in the captured
-    /// image, which is read back from the clean offscreen texture.
+    /// Region-screenshot selection UI, drawn into the presented frame (like
+    /// the HUD, but before `frame.finish()` so the EGL surface stays bound and
+    /// the draws are covered by the frame's flush/fence). It never appears in
+    /// captures, which are read back from the clean offscreen texture.
     ///
     /// `rect` is the normalized selection `(x, y, w, h)` in output pixels
     /// (top-left origin), or a zero-sized rect before the drag starts.
     #[allow(clippy::too_many_arguments)]
     pub fn render_region_overlay(
         &mut self,
-        renderer: &mut GlowRenderer,
+        gl: &glow::Context,
         rect: (i32, i32, i32, i32),
         dragging: bool,
         cursor_pos: (f64, f64),
@@ -1243,7 +1271,7 @@ impl Gl3dPipeline {
             Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, Vec3::new(ndc_x, ndc_y, 0.0))
         };
 
-        let _ = renderer.with_context(|gl| unsafe {
+        unsafe {
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DEPTH_TEST);
@@ -1326,7 +1354,165 @@ impl Gl3dPipeline {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
-        });
+        }
+    }
+
+    /// Ring menu overlay: dim scrim + CPU-rasterized radial menu centered on
+    /// the output. Drawn into the presented frame before `frame.finish()`
+    /// (like the HUD) so it is not part of offscreen screenshots/recordings.
+    pub fn render_ring_menu(
+        &mut self,
+        gl: &glow::Context,
+        serial: u64,
+        view: &RingView,
+        win_size: Size<i32, Physical>,
+        is_tty: bool,
+        cursor_pos: (f64, f64),
+    ) {
+        if win_size.w <= 0 || win_size.h <= 0 {
+            return;
+        }
+        let used = view.layout.used.clamp(1, RING_CANVAS);
+        let needs_upload = self.ring_cached_serial != Some(serial)
+            || self.ring_uploaded_used != used;
+        let rgba = if needs_upload {
+            let buf = ring::rasterize(view);
+            self.ring_cached_serial = Some(serial);
+            self.ring_uploaded_used = used;
+            Some(buf)
+        } else {
+            None
+        };
+
+        let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
+        let flip_v = if is_tty { 0.0_f32 } else { 1.0_f32 };
+        let quad_mvp = |px: f32, py: f32, pw: f32, ph: f32| {
+            let cx = px + pw * 0.5;
+            let cy = py + ph * 0.5;
+            let ndc_x = (2.0 * cx / win_size.w as f32) - 1.0;
+            let ndc_y = y_sign * ((2.0 * cy / win_size.h as f32) - 1.0);
+            let scale = Vec3::new(
+                (pw.max(0.0) / win_size.w as f32) / QUAD_HALF_W,
+                (ph.max(0.0) / win_size.h as f32) / QUAD_HALF_H,
+                1.0,
+            );
+            Mat4::from_scale_rotation_translation(
+                scale,
+                Quat::IDENTITY,
+                Vec3::new(ndc_x, ndc_y, 0.0),
+            )
+        };
+
+        let (left, top, scale) = ring::overlay_rect(used, win_size.w, win_size.h);
+        let disp = used as f32 * scale;
+
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.viewport(0, 0, win_size.w, win_size.h);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            if let Some(ref loc) = self.u_flip_v {
+                gl.uniform_1_f32(Some(loc), flip_v);
+            }
+
+            // Dim the scene behind the menu.
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 4);
+            }
+            if let Some(ref loc) = self.u_mvp {
+                gl.uniform_matrix_4_f32_slice(
+                    Some(loc),
+                    false,
+                    &quad_mvp(0.0, 0.0, win_size.w as f32, win_size.h as f32).to_cols_array(),
+                );
+            }
+            if let Some(ref loc) = self.u_color {
+                gl.uniform_3_f32(Some(loc), 0.02, 0.02, 0.05);
+            }
+            if let Some(ref loc) = self.u_alpha {
+                gl.uniform_1_f32(Some(loc), 0.40);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.ring_tex));
+            if let Some(ref bytes) = rgba {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    used,
+                    used,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(bytes)),
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            }
+            if let Some(ref loc) = self.u_mvp {
+                gl.uniform_matrix_4_f32_slice(
+                    Some(loc),
+                    false,
+                    &quad_mvp(left, top, disp, disp).to_cols_array(),
+                );
+            }
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
+            if let Some(ref loc) = self.u_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(ref loc) = self.u_alpha {
+                gl.uniform_1_f32(Some(loc), 1.0);
+            }
+            if let Some(ref loc) = self.u_uv_rect {
+                let frac = used as f32 / RING_CANVAS as f32;
+                gl.uniform_4_f32_slice(Some(loc), &[0.0, 0.0, frac, frac]);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+
+            if is_tty {
+                // The composited cursor lives in the offscreen texture, so
+                // it is covered by the overlay; redraw it on top.
+                let ndc_x = (2.0 * cursor_pos.0 as f32 / win_size.w as f32) - 1.0;
+                let ndc_y = y_sign * ((2.0 * cursor_pos.1 as f32 / win_size.h as f32) - 1.0);
+                let cursor_r = 9.0_f32;
+                let cursor_scale = Vec3::new(
+                    (cursor_r / win_size.w as f32) / QUAD_HALF_W,
+                    (cursor_r / win_size.h as f32) / QUAD_HALF_H,
+                    1.0,
+                );
+                let cursor_mvp = Mat4::from_scale_rotation_translation(
+                    cursor_scale,
+                    Quat::IDENTITY,
+                    Vec3::new(ndc_x, ndc_y, 0.0),
+                );
+                if let Some(ref loc) = self.u_mvp {
+                    gl.uniform_matrix_4_f32_slice(
+                        Some(loc),
+                        false,
+                        &cursor_mvp.to_cols_array(),
+                    );
+                }
+                if let Some(ref loc) = self.u_mode {
+                    gl.uniform_1_i32(Some(loc), 2);
+                }
+                if let Some(ref loc) = self.u_alpha {
+                    gl.uniform_1_f32(Some(loc), 1.0);
+                }
+                gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+            }
+
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
     }
 }
 

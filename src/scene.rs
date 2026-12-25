@@ -715,9 +715,13 @@ pub(crate) fn compute_popup_model(
     }
 
     let mut parent_parts = None;
+    // Base sort depth of the root parent surface, matching how the renderer
+    // orders that surface (windows use distance to camera, layers use 1.5).
+    let mut parent_base_depth = None;
     if let Some(root_surf) = cur_parent.as_ref() {
         if let Some(win) = windows.iter().find(|w| w.surface.wl_surface() == root_surf) {
             let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+            parent_base_depth = Some((p_pos - cam_pos).length());
             parent_parts = Some((
                 p_pos,
                 p_rot,
@@ -734,6 +738,8 @@ pub(crate) fn compute_popup_model(
         {
             let (p_pos, p_rot, p_scale) =
                 layer.transform_parts(cam_pos, cam_yaw, cam_pitch, layer_idx);
+            // Keep in sync with the layer DrawCall sort_depth in render.rs.
+            parent_base_depth = Some(1.5_f32);
             parent_parts = Some((
                 p_pos,
                 p_rot,
@@ -745,22 +751,31 @@ pub(crate) fn compute_popup_model(
             ));
         }
     }
-    let parent_parts = parent_parts.or_else(|| {
-        windows.get(focused_idx).map(|win| {
-            let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
-            (
-                p_pos,
-                p_rot,
-                p_scale,
-                win.tex_logical_size.0.max(1.0) as f32,
-                win.tex_logical_size.1.max(1.0) as f32,
-                win.tex_origin.0 as f32,
-                win.tex_origin.1 as f32,
-            )
-        })
-    })?;
+    let mut used_fallback = false;
+    let parent_parts = match parent_parts {
+        Some(parts) => Some(parts),
+        None => {
+            used_fallback = true;
+            windows.get(focused_idx).map(|win| {
+                let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+                (
+                    p_pos,
+                    p_rot,
+                    p_scale,
+                    win.tex_logical_size.0.max(1.0) as f32,
+                    win.tex_logical_size.1.max(1.0) as f32,
+                    win.tex_origin.0 as f32,
+                    win.tex_origin.1 as f32,
+                )
+            })
+        }
+    }?;
     let (p_pos, p_rot, p_scale, parent_w, parent_h, parent_origin_x, parent_origin_y) =
         parent_parts;
+    if used_fallback {
+        parent_base_depth = Some((p_pos - cam_pos).length());
+    }
+    let base_depth = parent_base_depth.unwrap_or_else(|| (p_pos - cam_pos).length());
     let pop_w = popup.tex_logical_size.0.max(1.0) as f32;
     let pop_h = popup.tex_logical_size.1.max(1.0) as f32;
 
@@ -773,14 +788,20 @@ pub(crate) fn compute_popup_model(
 
     let local_x = (u * 2.0 - 1.0) * QUAD_HALF_W * p_scale.x;
     let local_y = (1.0 - v * 2.0) * QUAD_HALF_H * p_scale.y;
-    let z_lift = 0.035 * (depth_level as f32) + (1.0 - ease) * 0.12;
+    // Each nesting level floats the menu further in front of its parent so
+    // nested dropdowns stack in increasing closeness, always above the window
+    // or layer surface that owns them.
+    let z_lift = 0.11 * (depth_level as f32) + (1.0 - ease) * 0.12;
 
     let world_pos = p_pos + p_rot * Vec3::new(local_x, local_y, z_lift);
     let sx = (p_scale.x * (pop_w / parent_w) * ease).max(0.005);
     let sy = (p_scale.y * (pop_h / parent_h) * ease).max(0.005);
     let scale = Vec3::new(sx, sy, 1.0);
     let aspect = (sx * QUAD_HALF_W) / (sy * QUAD_HALF_H).max(0.001);
-    let depth = (world_pos - cam_pos).length();
+    // Sorting by the parent's own depth minus the lift (instead of the radial
+    // distance of the offset popup centre) guarantees a menu is never sorted
+    // behind its parent just because it sits near the window's edge.
+    let depth = (base_depth - z_lift).max(0.05);
 
     Some((
         Mat4::from_scale_rotation_translation(scale, p_rot, world_pos),

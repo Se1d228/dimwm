@@ -30,6 +30,10 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 
 - `bg_shader_scale = X.X` : render scale of the background shader relative to the output size (default `0.25`, i.e. quarter resolution; `1.0` is full res, `"50%"` also works). Lower values are much cheaper on the GPU but blurrier.
 
+- `autostart = "CMD"` : command launched once when dimwm starts (shell syntax, with `WAYLAND_DISPLAY` set). Repeat the key for multiple commands, or use a list: `autostart = ["waybar", "mako"]` (multiline lists work too).
+
+- `bind = Mod + Alt, Space, ring_menu` : toggles the radial ring menu (default `Mod+Alt+Space`). The center shows the clock/date and an apps button; the first ring holds tray icons, NetworkManager, PulseAudio and battery status; the second ring evenly displays running apps and automatically expands its radius when there are too many. Click an app/window icon to focus or launch it, use the mouse wheel in the app list to flip pages, and `Esc`/right-click to close.
+
 the background fragment shader can declare these uniforms: `u_time`, `u_resolution`, `u_cam_pos`, `u_cam_yaw`, `u_cam_pitch`, `u_cam_dist`, `u_y_sign`, plus camera movement: `u_cam_vel` (vec3 velocity, units/sec), `u_cam_speed` / `u_move_speed` (float, its length), `u_cam_ang_vel` (vec2 yaw/pitch rates, rad/sec) and `u_cam_dist_vel` (float zoom rate). Shaders using `u_time` or the movement uniforms redraw every frame; others are cached and only re-render when the camera moves.
 
 the other ones are pretty obvious i assume.

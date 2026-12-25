@@ -32,6 +32,7 @@ pub(crate) enum Action {
     StretchScreen,
     SnapTile,
     ReloadConfig,
+    RingMenu,
     Exit,
 }
 
@@ -157,6 +158,7 @@ pub(crate) struct Config {
     pub bg_shader_scale: f32,
     pub binds: Vec<Keybind>,
     pub mouse_binds: Vec<MouseBind>,
+    pub autostart: Vec<String>,
 }
 
 impl Default for Config {
@@ -286,6 +288,12 @@ bg_shader_scale = 0.25
 # Solid fallback background color when bg_shader = "none"
 bg_color = "#101018"
 
+# Commands launched once when dimwm starts.
+# Repeat the key for several commands, or use a list:
+#   autostart = ["waybar", "mako"]
+# autostart = "swaybg -i ~/wallpaper.png"
+autostart = []
+
 # 3D mouse bindings: mouse_bind = MODS, BUTTON, ACTION
 # Buttons: none, lmb, rmb, mmb, side1, side2
 # Actions: camera_look, move_freehand, move_orbit, rotate_free, rotate_x, rotate_y, rotate_z
@@ -307,7 +315,7 @@ mouse_bind = Mod + C, none, rotate_z
 #   resize_up, resize_down, resize_left, resize_right,
 #   zoom_in, zoom_out, reset_view,
 #   fullscreen, stretch_screen, snap_tile,
-#   reload_config, exit
+#   ring_menu, reload_config, exit
 bind = Mod, Return, exec alacritty
 bind = Mod, Space, exec fuzzel
 bind = Mod, E, exec thunar
@@ -331,6 +339,7 @@ bind = Mod + Shift, Right, resize_right
 bind = Mod, equal, zoom_in
 bind = Mod, minus, zoom_out
 bind = Mod, 0, reset_view
+bind = Mod + Alt, Space, ring_menu
 bind = Mod + Shift, R, reload_config
 bind = Mod + Shift, E, exit
 "##
@@ -362,6 +371,7 @@ fn default_binds() -> Vec<Keybind> {
         ("Mod", "equal", "zoom_in"),
         ("Mod", "minus", "zoom_out"),
         ("Mod", "0", "reset_view"),
+        ("Mod + Alt", "Space", "ring_menu"),
         ("Mod + Shift", "R", "reload_config"),
         ("Mod + Shift", "E", "exit"),
     ];
@@ -509,17 +519,39 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
     if !root_has_key(existing, "bg_shader_scale") {
         additions.push("bg_shader_scale = 0.25".to_string());
     }
+    if !root_has_key(existing, "autostart") && !root_has_key(existing, "exec_on_start") {
+        additions.push(
+            "# Commands launched once when dimwm starts (repeat or use a list)\n\
+             autostart = []"
+                .to_string(),
+        );
+    }
     // Configs generated before the region-screenshot UI existed have no
     // Mod+P bind (and any explicit bind list replaces the defaults), so
     // add it when no bind line mentions the action. The actions comment
     // in the template also contains the word, hence the line check.
+    // Only migrate explicit bind lists; a config with no binds at all uses
+    // default_binds(), which already contains both actions. Adding a single
+    // bind line there would suppress all the other defaults.
+    let has_bind_lines = existing.lines().any(|line| {
+        let l = strip_comment(line).trim().to_ascii_lowercase();
+        l == "[[bind]]" || l.starts_with("bind =") || l.starts_with("bind=")
+    });
     let has_region_bind = existing.lines().any(|line| {
         let l = strip_comment(line).trim().to_ascii_lowercase();
         l.starts_with("bind")
             && (l.contains("regionscreenshot") || l.contains("region_screenshot"))
     });
-    if !has_region_bind {
+    if has_bind_lines && !has_region_bind {
         additions.push("bind = Mod, P, regionscreenshot".to_string());
+    }
+    let has_ring_bind = existing.lines().any(|line| {
+        let l = strip_comment(line).trim().to_ascii_lowercase();
+        l.starts_with("bind")
+            && (l.contains("ring_menu") || l.contains("ringmenu") || l.contains("radial_menu"))
+    });
+    if has_bind_lines && !has_ring_bind {
+        additions.push("bind = Mod + Alt, Space, ring_menu".to_string());
     }
     if !root_has_key(existing, "mouse_bind") && !has_table(existing, "mouse_bind") {
         additions.push(
@@ -633,10 +665,26 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
     let mut mouse_binds_specified = false;
     let mut custom_shader_path: Option<String> = None;
     let mut draft: Option<TableDraft> = None;
+    let mut autostart_multiline: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
+            continue;
+        }
+
+        if let Some(buf) = autostart_multiline.as_mut() {
+            buf.push(' ');
+            buf.push_str(line);
+            if line.ends_with(']') {
+                let full = autostart_multiline.take().unwrap_or_default();
+                for cmd in parse_string_list(&full) {
+                    let cmd = cmd.trim().to_string();
+                    if !cmd.is_empty() {
+                        cfg.autostart.push(cmd);
+                    }
+                }
+            }
             continue;
         }
 
@@ -750,6 +798,18 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
                     }
                 }
             }
+            "autostart" | "exec_on_start" | "startup" => {
+                if val.starts_with('[') && !val.trim_end().ends_with(']') {
+                    autostart_multiline = Some(val.to_string());
+                } else {
+                    for cmd in parse_string_list(val) {
+                        let cmd = cmd.trim().to_string();
+                        if !cmd.is_empty() {
+                            cfg.autostart.push(cmd);
+                        }
+                    }
+                }
+            }
             "bind" => {
                 binds_specified = true;
                 let parsed = parse_bind_line(val).or_else(|| {
@@ -827,6 +887,7 @@ impl Config {
             bg_shader_scale: 0.25,
             binds: Vec::new(),
             mouse_binds: Vec::new(),
+            autostart: Vec::new(),
         }
     }
 
@@ -901,6 +962,54 @@ impl Config {
 
     pub fn reload() -> Option<Self> {
         Self::load_internal(false)
+    }
+}
+
+/// Parses either a single TOML-ish scalar (`"cmd"` / `cmd`) or a bracketed
+/// list (`["cmd 1", 'cmd 2']`) used by `autostart`.
+fn parse_string_list(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        let mut chars = inner.chars().peekable();
+        let flush = |cur: &mut String, out: &mut Vec<String>| {
+            let v = cur.trim().to_string();
+            if !v.is_empty() {
+                out.push(v);
+            }
+            cur.clear();
+        };
+        while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                    cur.push(c);
+                } else if q == b'"' && c == '\\' {
+                    escaped = true;
+                } else if c as u8 == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c as u8);
+            } else if c == ',' {
+                flush(&mut cur, &mut out);
+            } else {
+                cur.push(c);
+            }
+        }
+        flush(&mut cur, &mut out);
+        return out;
+    }
+    let single = unquote(t);
+    if single.is_empty() || single.eq_ignore_ascii_case("none") || single == "[]" {
+        Vec::new()
+    } else {
+        vec![single.to_string()]
     }
 }
 
@@ -1120,6 +1229,7 @@ fn parse_action(s: &str) -> Option<Action> {
         "stretch_screen" | "stretch" | "maximize_screen" => Some(Action::StretchScreen),
         "snap_tile" | "snap" | "tile_snap" => Some(Action::SnapTile),
         "reload_config" | "reload" => Some(Action::ReloadConfig),
+        "ring_menu" | "ringmenu" | "radial_menu" | "menu" => Some(Action::RingMenu),
         "exit" | "quit" => Some(Action::Exit),
         _ => None,
     }
@@ -1252,4 +1362,43 @@ fn parse_keysym(name: &str) -> Option<Keysym> {
         }
     };
     Some(normalize_sym(sym))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_autostart_scalar_list_and_multiline() {
+        let content = r#"
+autostart = "first --flag"
+autostart = ["second", 'third with space']
+autostart = [
+  "fourth",
+  "fifth",
+]
+"#;
+        let cfg = parse_config(content, std::path::Path::new("/tmp"));
+        assert_eq!(
+            cfg.autostart,
+            vec![
+                "first --flag".to_string(),
+                "second".to_string(),
+                "third with space".to_string(),
+                "fourth".to_string(),
+                "fifth".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_ring_menu_action_and_default_bind() {
+        let cfg = parse_config("bind = Mod + Alt, Space, ring_menu\n", std::path::Path::new("/tmp"));
+        assert!(cfg
+            .binds
+            .iter()
+            .any(|b| b.action == Action::RingMenu));
+        assert!(default_binds()
+            .iter()
+            .any(|b| b.action == Action::RingMenu));
+    }
 }
