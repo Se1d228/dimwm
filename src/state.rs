@@ -788,6 +788,18 @@ impl State {
         }
     }
 
+    fn move_focused_window(&mut self, delta: Vec3) {
+        let Some(win) = self.windows.get_mut(self.focused_idx) else {
+            return;
+        };
+        if win.closing || win.is_fullscreen {
+            return;
+        }
+        win.pos += delta;
+        win.vel = Vec3::ZERO;
+        win.ang_vel = Vec3::ZERO;
+    }
+
     /// Snaps the focused window edge-to-edge next to its nearest neighbor in 3D space.
     fn snap_to_nearest_window(&mut self) {
         let idx = self.focused_idx;
@@ -969,6 +981,30 @@ impl State {
             Action::VolumeMute => ring::trigger_audio_toggle(&self.socket_name),
             Action::BrightnessUp => ring::step_brightness(&self.socket_name, 5),
             Action::BrightnessDown => ring::step_brightness(&self.socket_name, -5),
+            Action::MoveWindowLeft => {
+                let delta = -self.cam_right() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowRight => {
+                let delta = self.cam_right() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowUp => {
+                let cam_up = self.cam_right().cross(self.cam_forward()).normalize();
+                self.move_focused_window(cam_up * 0.22);
+            }
+            Action::MoveWindowDown => {
+                let cam_up = self.cam_right().cross(self.cam_forward()).normalize();
+                self.move_focused_window(-cam_up * 0.22);
+            }
+            Action::MoveWindowForward => {
+                let delta = self.cam_forward() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowBack => {
+                let delta = -self.cam_forward() * 0.22;
+                self.move_focused_window(delta);
+            }
             Action::Exit => {
                 self.running = false;
             }
@@ -1586,6 +1622,19 @@ InputEvent::PointerMotionAbsolute { event } => {
                 let time = InputTime::now();
 
                 if state == ButtonState::Pressed {
+                    // Track the pressed button so mouse_bind actions that require
+                    // a button (move_freehand, move_orbit, rotate_*, ...) match
+                    // while the button is held.
+                    self.held_buttons.insert(code);
+                    self.sync_grab_state();
+                    if self.space_pressed {
+                        // Compositor grabbed the pointer for a window drag:
+                        // swallow the press so the client doesn't get an
+                        // unmatched button press and focus the grabbed window.
+                        self.swallowed_buttons.insert(code);
+                        self.update_focus();
+                        return;
+                    }
                     // If region screenshot is active, swallow the click and track
                     if self.region_screenshot_active {
                         self.swallowed_buttons.insert(code);

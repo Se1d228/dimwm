@@ -38,6 +38,12 @@ pub(crate) enum Action {
     VolumeMute,
     BrightnessUp,
     BrightnessDown,
+    MoveWindowLeft,
+    MoveWindowRight,
+    MoveWindowUp,
+    MoveWindowDown,
+    MoveWindowForward,
+    MoveWindowBack,
     Exit,
 }
 
@@ -302,6 +308,12 @@ autostart = []
 # 3D mouse bindings: mouse_bind = MODS, BUTTON, ACTION
 # Buttons: none, lmb, rmb, mmb, side1, side2
 # Actions: camera_look, move_freehand, move_orbit, rotate_free, rotate_x, rotate_y, rotate_z
+#   Mod + move mouse (none)  -> look around
+#   Mod + LMB drag           -> move window freely in the camera plane
+#   Mod + RMB drag           -> orbit window around the camera
+#   Mod + MMB drag           -> rotate window freely
+#   Mod + Side1/Side2 drag   -> rotate window Y/X
+#   Mod + Z/X/C + move mouse -> rotate window Y/X/Z
 mouse_bind = Mod, none, camera_look
 mouse_bind = Mod, lmb, move_freehand
 mouse_bind = Mod, rmb, move_orbit
@@ -321,7 +333,10 @@ mouse_bind = Mod + C, none, rotate_z
 #   zoom_in, zoom_out, reset_view,
 #   fullscreen, stretch_screen, snap_tile,
 #   ring_menu, volume_up, volume_down, volume_mute,
-#   brightness_up, brightness_down, reload_config, exit
+#   brightness_up, brightness_down,
+#   move_window_left, move_window_right, move_window_up, move_window_down,
+#   move_window_forward, move_window_back,
+#   reload_config, exit
 bind = Mod, Return, exec alacritty
 bind = Mod, Space, exec fuzzel
 bind = Mod, E, exec thunar
@@ -351,6 +366,12 @@ bind = None, XF86AudioLowerVolume, volume_down
 bind = None, XF86AudioMute, volume_mute
 bind = None, XF86MonBrightnessUp, brightness_up
 bind = None, XF86MonBrightnessDown, brightness_down
+bind = Mod + Ctrl, Left, move_window_left
+bind = Mod + Ctrl, Right, move_window_right
+bind = Mod + Ctrl, Up, move_window_up
+bind = Mod + Ctrl, Down, move_window_down
+bind = Mod + Ctrl, Page_Up, move_window_forward
+bind = Mod + Ctrl, Page_Down, move_window_back
 bind = Mod + Shift, R, reload_config
 bind = Mod + Shift, E, exit
 "##
@@ -388,6 +409,12 @@ fn default_binds() -> Vec<Keybind> {
         ("None", "XF86AudioMute", "volume_mute"),
         ("None", "XF86MonBrightnessUp", "brightness_up"),
         ("None", "XF86MonBrightnessDown", "brightness_down"),
+        ("Mod + Ctrl", "Left", "move_window_left"),
+        ("Mod + Ctrl", "Right", "move_window_right"),
+        ("Mod + Ctrl", "Up", "move_window_up"),
+        ("Mod + Ctrl", "Down", "move_window_down"),
+        ("Mod + Ctrl", "Page_Up", "move_window_forward"),
+        ("Mod + Ctrl", "Page_Down", "move_window_back"),
         ("Mod + Shift", "R", "reload_config"),
         ("Mod + Shift", "E", "exit"),
     ];
@@ -583,6 +610,12 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
             ("volume_mute", "bind = None, XF86AudioMute, volume_mute"),
             ("brightness_up", "bind = None, XF86MonBrightnessUp, brightness_up"),
             ("brightness_down", "bind = None, XF86MonBrightnessDown, brightness_down"),
+            ("move_window_left", "bind = Mod + Ctrl, Left, move_window_left"),
+            ("move_window_right", "bind = Mod + Ctrl, Right, move_window_right"),
+            ("move_window_up", "bind = Mod + Ctrl, Up, move_window_up"),
+            ("move_window_down", "bind = Mod + Ctrl, Down, move_window_down"),
+            ("move_window_forward", "bind = Mod + Ctrl, Page_Up, move_window_forward"),
+            ("move_window_back", "bind = Mod + Ctrl, Page_Down, move_window_back"),
         ];
         for (action, line) in media_binds {
             if !has_action(action) {
@@ -1282,6 +1315,16 @@ fn parse_action(s: &str) -> Option<Action> {
         "brightness_down" | "brightdown" | "brightnessdown" | "bright_down" => {
             Some(Action::BrightnessDown)
         }
+        "move_window_left" | "move_left" | "window_left" => Some(Action::MoveWindowLeft),
+        "move_window_right" | "move_right" | "window_right" => Some(Action::MoveWindowRight),
+        "move_window_up" | "move_up" | "window_up" => Some(Action::MoveWindowUp),
+        "move_window_down" | "move_down" | "window_down" => Some(Action::MoveWindowDown),
+        "move_window_forward" | "move_forward" | "window_forward" | "move_window_front" => {
+            Some(Action::MoveWindowForward)
+        }
+        "move_window_back" | "move_back" | "window_back" | "move_window_backward" => {
+            Some(Action::MoveWindowBack)
+        }
         "exit" | "quit" => Some(Action::Exit),
         _ => None,
     }
@@ -1458,6 +1501,12 @@ autostart = [
             Action::VolumeMute,
             Action::BrightnessUp,
             Action::BrightnessDown,
+            Action::MoveWindowLeft,
+            Action::MoveWindowRight,
+            Action::MoveWindowUp,
+            Action::MoveWindowDown,
+            Action::MoveWindowForward,
+            Action::MoveWindowBack,
         ] {
             assert!(default_binds().iter().any(|b| b.action == act));
         }
