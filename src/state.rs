@@ -432,6 +432,30 @@ impl State {
         )
     }
 
+    /// World-space direction of the ray from the camera through the cursor.
+    fn cursor_ray_dir(&self) -> Vec3 {
+        let size = self.backend.size();
+        if size.w <= 0 || size.h <= 0 {
+            return self.cam_forward();
+        }
+        let ndc_x = (2.0 * self.cursor_pos.0 as f32 / size.w as f32) - 1.0;
+        let ndc_y = self.y_sign() * ((2.0 * self.cursor_pos.1 as f32 / size.h as f32) - 1.0);
+        let inv_vp = self.view_proj().inverse();
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if near_h.w.abs() < 1e-6 || far_h.w.abs() < 1e-6 {
+            return self.cam_forward();
+        }
+        let near = near_h.truncate() / near_h.w;
+        let far = far_h.truncate() / far_h.w;
+        let dir = (far - near).normalize_or_zero();
+        if dir.length_squared() > 0.001 {
+            dir
+        } else {
+            self.cam_forward()
+        }
+    }
+
     fn current_mod_mask(&self) -> ModMask {
         ModMask {
             main: false,
@@ -538,19 +562,6 @@ impl State {
 
         if let Some(layer) = self.layers.last() {
             let target = layer.surface.wl_surface().clone();
-            if let Some(kbd) = self.seat.get_keyboard() {
-                kbd.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
-            }
-            return;
-        }
-
-        if let Some(popup) = self
-            .popups
-            .iter()
-            .rev()
-            .find(|p| p.visible && p.surface.alive())
-        {
-            let target = popup.surface.wl_surface().clone();
             if let Some(kbd) = self.seat.get_keyboard() {
                 kbd.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
             }
@@ -1532,7 +1543,7 @@ impl State {
         self.update_ring_slider_drag();
         return;
     }
-    if self.active_mouse_action().is_none() && size.w > 0 && size.h > 0 {
+    if size.w > 0 && size.h > 0 {
         self.cursor_pos.0 =
             (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
         self.cursor_pos.1 =
@@ -1568,9 +1579,7 @@ InputEvent::PointerMotionAbsolute { event } => {
         self.update_ring_slider_drag();
         return;
     }
-    if self.active_mouse_action().is_none() {
-        self.cursor_pos = pos;
-    }
+    self.cursor_pos = pos;
     self.process_pointer_move(dx, dy);
     }
     InputEvent::PointerButton { event } => {
@@ -1767,18 +1776,25 @@ InputEvent::PointerMotionAbsolute { event } => {
                         0.0
                     };
                     if scroll_steps.abs() > 1e-4 {
+                        // Move along the ray under the cursor instead of the
+                        // camera center axis, so zooming happens around the
+                        // point the cursor is aimed at.
+                        let ray_dir = self.cursor_ray_dir();
                         let forward = self.cam_forward();
                         if self.shift_pressed {
-                            let target_idx = self.hovered_idx.unwrap_or(self.focused_idx);
+                            let target_idx = match self.raycast_target() {
+                                Some(RaycastHit::Window { idx, .. }) => idx,
+                                _ => self.hovered_idx.unwrap_or(self.focused_idx),
+                            };
                             let cam_pos = self.cam_pos;
                             if let Some(win) = self.windows.get_mut(target_idx) {
                                 if !win.closing && !win.is_fullscreen {
                                     self.focused_idx = target_idx;
-                                    let step = forward * (scroll_steps * 0.22);
+                                    let step = ray_dir * (scroll_steps * 0.22);
                                     let next_pos = win.pos + step;
                                     if (next_pos - cam_pos).dot(forward) > 0.55 {
                                         win.pos = next_pos;
-                                        win.vel = (win.vel + forward * (scroll_steps * 2.4))
+                                        win.vel = (win.vel + ray_dir * (scroll_steps * 2.4))
                                             .clamp_length_max(14.0);
                                     } else {
                                         win.vel = Vec3::ZERO;
@@ -1786,7 +1802,7 @@ InputEvent::PointerMotionAbsolute { event } => {
                                 }
                             }
                         } else {
-                            self.target_pos += forward * (scroll_steps * 0.45);
+                            self.target_pos += ray_dir * (scroll_steps * 0.45);
                         }
                     }
                     return;
@@ -1806,8 +1822,59 @@ InputEvent::PointerMotionAbsolute { event } => {
                 if let Some(v) = event.amount_v120(Axis::Vertical) {
                     frame = frame.v120(Axis::Vertical, v as i32);
                 }
+                // Refresh pointer focus/location from the current cursor ray
+                // before scrolling: Wayland axis events carry no coordinates,
+                // clients use the last motion position to pick what to scroll.
+                // Keeping focus stale makes scrolling affect the wrong pane or
+                // the previously hovered window.
+                let hit = self.raycast_target();
+                self.hovered_idx = match &hit {
+                    Some(RaycastHit::Window { idx, .. }) => Some(*idx),
+                    _ => None,
+                };
+                let focus = match hit {
+                    Some(RaycastHit::Layer {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                    })
+                    | Some(RaycastHit::Popup {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                    })
+                    | Some(RaycastHit::Window {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                        ..
+                    }) => Some((surf, surf_origin, (sx, sy))),
+                    None => None,
+                };
                 if let Some(ptr) = self.seat.get_pointer() {
-                    ptr.axis(self, frame);
+                    let serial = SERIAL_COUNTER.next_serial();
+                    if let Some((surf, surf_origin, (sx, sy))) = focus {
+                        ptr.motion(
+                            self,
+                            Some((surf, surf_origin)),
+                            &MotionEvent {
+                                location: (sx, sy).into(),
+                                serial,
+                                time,
+                            },
+                        );
+                        ptr.axis(self, frame);
+                    } else {
+                        ptr.motion(
+                            self,
+                            None,
+                            &MotionEvent {
+                                location: (0.0, 0.0).into(),
+                                serial,
+                                time,
+                            },
+                        );
+                    }
                     ptr.frame(self);
                 }
             }
@@ -1864,6 +1931,20 @@ InputEvent::PointerMotionAbsolute { event } => {
 
                             state.sync_grab_state();
 
+                            // Let modifier key transitions reach the focused
+                            // client even while compositor UI/modal states are
+                            // active; otherwise released Super/Alt stay stuck
+                            // in the client's modifier state after closing the
+                            // ring menu or region screenshot UI.
+                            let raw_sym = sym.raw();
+                            let is_modifier_key = matches!(
+                                raw_sym,
+                                0xffe1..=0xffee | 0xfe03 | 0xfe11 | 0xff7e
+                            );
+                            if is_modifier_key {
+                                return FilterResult::Forward;
+                            }
+
                             if state.ring_menu.open {
                                 if key_state == KeyState::Pressed {
                                     let raw = sym.raw();
@@ -1889,11 +1970,7 @@ InputEvent::PointerMotionAbsolute { event } => {
                                     }
                                     if sym == Keysym::Escape {
                                         state.ring_slider_drag = None;
-                                        if state.ring_menu.app_menu_open {
-                                            state.ring_menu.set_app_menu_open(false);
-                                        } else {
-                                            state.ring_menu.close();
-                                        }
+                                        state.ring_menu.close();
                                     } else if raw == 0xff56 {
                                         state.ring_menu.change_page(1);
                                     } else if raw == 0xff55 {
