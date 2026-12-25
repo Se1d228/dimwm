@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use glow::HasContext;
 use smithay::{
     backend::{
@@ -26,7 +26,7 @@ use smithay::{
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
 use crate::ring::{self, RingView, CANVAS as RING_CANVAS};
@@ -62,18 +62,29 @@ fn next_output_stamp() -> u64 {
 pub(crate) struct ScreenRecorder {
     tx: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
     pub width: i32,
     pub height: i32,
     pub filename: String,
     pub paused: bool,
     recorded_duration: Duration,
     last_tick: Instant,
-    pub last_frame_time: Instant,
     pub frame_interval: Duration,
+    next_frame_time: Instant,
+    video_pid: Option<u32>,
+    audio_pid: Option<u32>,
+    audio_child: Option<std::process::Child>,
+    audio_path: Option<PathBuf>,
+    video_path: PathBuf,
+    final_path: PathBuf,
+    mux_audio: bool,
+    stopped: bool,
+    frames_sent: u64,
+    owed_slots: u32,
 }
 
 impl ScreenRecorder {
-    pub fn start(w: i32, h: i32, fps: u32) -> Result<Self, String> {
+    pub fn start(w: i32, h: i32, fps: u32, record_audio: bool) -> Result<Self, String> {
         let even_w = w & !1;
         let even_h = h & !1;
         if even_w <= 0 || even_h <= 0 {
@@ -91,47 +102,60 @@ impl ScreenRecorder {
 
         let ts = next_output_stamp();
         let filename = format!("dimwm_{ts}.mp4");
-        let path = vid_dir.join(&filename);
+        let final_path = vid_dir.join(&filename);
 
-        let stderr_cfg = fs::File::create("/tmp/dimwm_ffmpeg.log")
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
-
+        let audio_device = if record_audio {
+            default_sink_monitor()
+        } else {
+            None
+        };
+        if record_audio && audio_device.is_none() {
+            eprintln!(
+                "[dimwm] recording audio requested, but no PulseAudio default sink monitor found"
+            );
+        }
+        let want_audio = audio_device.is_some();
+        let audio_path = want_audio.then(|| vid_dir.join(format!(".dimwm_{ts}.pcm")));
+        // Keep the video in a hidden temp file while audio capture is planned;
+        // if parec fails to start, finalize simply renames it to the final path.
+        let video_path = if want_audio {
+            vid_dir.join(format!(".dimwm_{ts}.video.mp4"))
+        } else {
+            final_path.clone()
+        };
         let size_arg = format!("{even_w}x{even_h}");
         let fps_arg = capture_fps.to_string();
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s:v",
-                &size_arg,
-                "-r",
-                &fps_arg,
-                "-i",
-                "-",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "20",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(stderr_cfg)
-            .spawn()
-            .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
+        let mut child = spawn_recorder_ffmpeg(&size_arg, &fps_arg, &video_path)?;
 
         thread::sleep(Duration::from_millis(40));
         if let Ok(Some(status)) = child.try_wait() {
             let err_log = fs::read_to_string("/tmp/dimwm_ffmpeg.log").unwrap_or_default();
             return Err(format!("ffmpeg exited on startup ({status}):\n{err_log}"));
+        }
+        let video_pid = Some(child.id());
+
+        // Start audio capture only after the video ffmpeg has come up, so the
+        // average starts nearly simultaneously with the first captured frame.
+        let mut audio_child: Option<std::process::Child> = None;
+        let mut audio_pid: Option<u32> = None;
+        let mut mux_audio = false;
+        if want_audio {
+            if let (Some(device), Some(ap)) = (audio_device.as_deref(), audio_path.as_ref()) {
+                match spawn_audio_capture(device, ap) {
+                    Ok(achild) => {
+                        audio_pid = Some(achild.id());
+                        audio_child = Some(achild);
+                        mux_audio = true;
+                    }
+                    Err(e) => {
+                        eprintln!("[dimwm] failed to start parec audio capture: {e}");
+                        let _ = fs::remove_file(ap);
+                    }
+                }
+            }
+        }
+        if mux_audio {
+            println!("[dimwm] recording with audio from default sink monitor");
         }
 
         let mut stdin = match child.stdin.take() {
@@ -139,15 +163,21 @@ impl ScreenRecorder {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(mut ac) = audio_child {
+                    let _ = ac.kill();
+                    let _ = ac.wait();
+                }
+                if let Some(ap) = &audio_path {
+                    let _ = fs::remove_file(ap);
+                }
                 return Err("failed to open ffmpeg stdin".to_string());
             }
         };
 
-        // Bounded queue of full frames: 2 queued + 1 in the writer thread
-        // caps recording RAM at ~3 frames instead of ~5 (a 4K RGBA frame
-        // is ~33 MB). Frames already drop (try_send) when ffmpeg lags.
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
-        let saved_path = path.clone();
+        // Bounded queue of full frames: a few queued + 1 in the writer thread
+        // caps recording RAM while absorbing short encoder bursts.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(3);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
 
         let worker = thread::spawn(move || {
             while let Ok(frame) = rx.recv() {
@@ -157,34 +187,45 @@ impl ScreenRecorder {
             }
             drop(stdin);
             match child.wait() {
-                Ok(st) if st.success() => {
-                    println!("[dimwm] recording saved: {}", saved_path.display());
-                }
+                Ok(st) if st.success() => {}
                 Ok(st) => {
                     eprintln!(
-                        "[dimwm] ffmpeg exited with error ({st}), see /tmp/dimwm_ffmpeg.log"
+                        "[dimwm] ffmpeg video recording exited with error ({st}), see /tmp/dimwm_ffmpeg.log"
                     );
                 }
                 Err(e) => {
                     eprintln!("[dimwm] failed waiting for ffmpeg: {e}");
                 }
             }
+            let _ = done_tx.send(());
         });
 
-        println!("[dimwm] screen recording started -> {}", path.display());
+        println!("[dimwm] screen recording started -> {}", final_path.display());
         let now = Instant::now();
 
         Ok(Self {
             tx: Some(tx),
             worker: Some(worker),
+            done_rx: Some(done_rx),
             width: even_w,
             height: even_h,
             filename,
             paused: false,
             recorded_duration: Duration::ZERO,
             last_tick: now,
-            last_frame_time: now.checked_sub(frame_interval).unwrap_or(now),
             frame_interval,
+            // Capture the first frame at the next rendered frame immediately.
+            next_frame_time: now,
+            video_pid,
+            audio_pid,
+            audio_child,
+            audio_path,
+            video_path,
+            final_path,
+            mux_audio,
+            stopped: false,
+            frames_sent: 0,
+            owed_slots: 0,
         })
     }
 
@@ -198,31 +239,139 @@ impl ScreenRecorder {
 
     pub fn toggle_pause(&mut self) {
         if self.paused {
-            self.last_tick = Instant::now();
+            let now = Instant::now();
+            self.last_tick = now;
             self.paused = false;
+            self.next_frame_time = now + self.frame_interval;
+            signal_pid(self.video_pid, libc::SIGCONT);
+            signal_pid(self.audio_pid, libc::SIGCONT);
             println!("[dimwm] recording resumed");
         } else {
             self.recorded_duration += self.last_tick.elapsed();
             self.paused = true;
+            // Freeze video and audio capture so they stay in sync.
+            signal_pid(self.video_pid, libc::SIGSTOP);
+            signal_pid(self.audio_pid, libc::SIGSTOP);
             println!("[dimwm] recording paused");
         }
     }
 
-    pub fn push_frame(&mut self, rgba: Vec<u8>) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(rgba);
+    /// How many fixed-fps frame slots have become due by `now`.
+    /// Uses a real deadline (not "time since last frame") so a 30 fps
+    /// recording on a 60 Hz output captures every second vblank instead of
+    /// occasionally skipping to every third vblank.
+    pub fn due_capture_slots(&self, now: Instant) -> u32 {
+        if self.paused {
+            return 0;
+        }
+        let tolerance = Duration::from_millis(4);
+        if now + tolerance < self.next_frame_time {
+            return 0;
+        }
+        let mut slots = 0_u32;
+        let mut deadline = self.next_frame_time;
+        while now + tolerance >= deadline && slots < 6 {
+            slots += 1;
+            deadline += self.frame_interval;
+        }
+        // After a long stall don't try to replay minutes of duplicated
+        // frames; resync the deadline (audio is paused/stopped together or
+        // the stall is extreme).
+        if now + tolerance > deadline + Duration::from_millis(200) {
+            slots = slots.max(1);
+        }
+        slots
+    }
+
+    pub fn commit_capture_slots(&mut self, now: Instant, slots: u32) {
+        self.next_frame_time += self.frame_interval * slots;
+        if now > self.next_frame_time + Duration::from_millis(200) {
+            self.next_frame_time = now + self.frame_interval;
+        }
+    }
+
+    /// Push a captured frame, duplicating it for any missed fps slots so the
+    /// video track's duration stays equal to real wall-clock time (prevents
+    /// recordings from playing back accelerated when a frame was missed).
+    pub fn push_captured(&mut self, rgba: Vec<u8>, slots: u32) {
+        if self.paused {
+            return;
+        }
+        let slots = slots.max(1) + self.owed_slots;
+        self.owed_slots = 0;
+        let mut frame = Some(rgba);
+        for i in 0..slots {
+            let data = if i + 1 == slots {
+                match frame.take() {
+                    Some(f) => f,
+                    None => break,
+                }
+            } else {
+                match frame.as_ref() {
+                    Some(f) => f.clone(),
+                    None => break,
+                }
+            };
+            if let Some(ref tx) = self.tx {
+                if tx.try_send(data).is_ok() {
+                    self.frames_sent += 1;
+                } else {
+                    // Encoder is momentarily full: remember skipped slots
+                    // and replay them as duplicates on the next capture so
+                    // the video timeline stays in real time.
+                    self.owed_slots += slots - i;
+                    break;
+                }
+            } else {
+                break;
+            }
         }
     }
 
     pub fn stop(&mut self) -> String {
+        if self.stopped {
+            return self.filename.clone();
+        }
+        self.stopped = true;
         if !self.paused {
             self.recorded_duration += self.last_tick.elapsed();
             self.paused = true;
         }
-        self.tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        signal_pid(self.video_pid, libc::SIGCONT);
+        signal_pid(self.audio_pid, libc::SIGCONT);
+        let _ = self.tx.take();
+
+        let worker = self.worker.take();
+        let done_rx = self.done_rx.take();
+        let video_pid = self.video_pid.take();
+        let audio_pid = self.audio_pid.take();
+        let audio_child = self.audio_child.take();
+        let audio_path = self.audio_path.take();
+        let video_path = self.video_path.clone();
+        let final_path = self.final_path.clone();
+        let mux_audio = self.mux_audio;
+        let frames_sent = self.frames_sent;
+        let capture_fps = 1.0 / self.frame_interval.as_secs_f64().max(1e-6);
+
+        // Finalization (waiting for ffmpeg, stopping parec, muxing audio) runs
+        // off the compositor thread so stopping a long recording never freezes
+        // the desktop even if ffmpeg is slow or stuck.
+        thread::spawn(move || {
+            finalize_recording(
+                worker,
+                done_rx,
+                video_pid,
+                audio_child,
+                audio_pid,
+                audio_path,
+                video_path,
+                final_path,
+                mux_audio,
+                frames_sent,
+                capture_fps,
+            );
+        });
+
         self.filename.clone()
     }
 }
@@ -230,6 +379,210 @@ impl ScreenRecorder {
 impl Drop for ScreenRecorder {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+fn signal_pid(pid: Option<u32>, sig: i32) {
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(pid as i32, sig);
+        }
+    }
+}
+
+fn default_sink_monitor() -> Option<String> {
+    let output = Command::new("pactl")
+        .args(["get-default-sink"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sink.is_empty() {
+        None
+    } else {
+        Some(format!("{sink}.monitor"))
+    }
+}
+
+fn spawn_audio_capture(device: &str, path: &std::path::Path) -> Result<std::process::Child, String> {
+    let file = fs::File::create(path).map_err(|e| format!("failed to create audio file: {e}"))?;
+    Command::new("parec")
+        .args([
+            "--raw",
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=2",
+            "--latency-msec=50",
+            "-d",
+            device,
+        ])
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn parec: {e}"))
+}
+
+fn spawn_recorder_ffmpeg(
+    size_arg: &str,
+    fps_arg: &str,
+    path: &PathBuf,
+) -> Result<std::process::Child, String> {
+    let stderr_cfg = fs::File::create("/tmp/dimwm_ffmpeg.log")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s:v",
+            size_arg,
+            "-r",
+            fps_arg,
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr_cfg)
+        .spawn()
+        .map_err(|e| format!("failed to spawn ffmpeg: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_recording(
+    worker: Option<JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
+    video_pid: Option<u32>,
+    mut audio_child: Option<std::process::Child>,
+    audio_pid: Option<u32>,
+    audio_path: Option<PathBuf>,
+    video_path: PathBuf,
+    final_path: PathBuf,
+    mux_audio: bool,
+    frames_sent: u64,
+    capture_fps: f64,
+) {
+    let mut finished = false;
+    if let Some(ref rx) = done_rx {
+        if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+            finished = true;
+        }
+        if !finished {
+            signal_pid(video_pid, libc::SIGINT);
+            finished = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        }
+        if !finished {
+            signal_pid(video_pid, libc::SIGKILL);
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
+    }
+    if let Some(handle) = worker {
+        let _ = handle.join();
+    }
+
+    if let Some(ref mut child) = audio_child {
+        let pid = audio_pid.unwrap_or_else(|| child.id());
+        unsafe {
+            libc::kill(pid as i32, libc::SIGCONT);
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        let mut exited = false;
+        for _ in 0..100 {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    let audio_bytes = audio_path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let audio_ok = mux_audio && audio_bytes > 2048;
+    let mut ready = false;
+
+    if audio_ok {
+        if let Some(ref ap) = audio_path {
+            let stderr_cfg = fs::File::create("/tmp/dimwm_ffmpeg_mux.log")
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            let video_duration = frames_sent as f64 / capture_fps.max(1.0);
+            let audio_duration = audio_bytes as f64 / (48000.0 * 2.0 * 2.0);
+            let trim_audio = audio_duration > video_duration + 0.05;
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+            ])
+            .arg(&video_path)
+            .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
+            .arg(ap)
+            .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]);
+            if trim_audio {
+                cmd.arg("-shortest");
+            }
+            let status = cmd
+                .arg(&final_path)
+                .stdout(Stdio::null())
+                .stderr(stderr_cfg)
+                .status();
+            match status {
+                Ok(st) if st.success() => ready = true,
+                Ok(st) => eprintln!(
+                    "[dimwm] audio mux failed ({st}), keeping video-only recording"
+                ),
+                Err(e) => eprintln!("[dimwm] failed to run mux ffmpeg: {e}"),
+            }
+        }
+    }
+
+    if !ready && video_path != final_path {
+        if fs::rename(&video_path, &final_path).is_ok() {
+            ready = true;
+        } else {
+            eprintln!(
+                "[dimwm] failed to finalize recording at {}",
+                final_path.display()
+            );
+        }
+    } else if video_path == final_path {
+        ready = final_path.is_file();
+    }
+
+    if video_path != final_path {
+        let _ = fs::remove_file(&video_path);
+    }
+    if let Some(ap) = audio_path {
+        let _ = fs::remove_file(ap);
+    }
+
+    if ready {
+        println!("[dimwm] recording saved: {}", final_path.display());
     }
 }
 
@@ -675,6 +1028,9 @@ pub(crate) struct Gl3dPipeline {
     region_tex: glow::Texture,
     /// `(sel_w, sel_h, dragging, label_w, label_h)` last uploaded to `region_tex`.
     region_cached: Option<(i32, i32, bool, i32, i32)>,
+    capture_fbo: glow::Framebuffer,
+    capture_tex: glow::Texture,
+    capture_tex_size: Option<(i32, i32)>,
     u_mvp: Option<glow::UniformLocation>,
     u_flip_v: Option<glow::UniformLocation>,
     u_tex: Option<glow::UniformLocation>,
@@ -1037,6 +1393,14 @@ impl Gl3dPipeline {
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
 
+        let capture_fbo = gl.create_framebuffer().unwrap();
+        let capture_tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(capture_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.bind_texture(glow::TEXTURE_2D, None);
         let u_mvp = gl.get_uniform_location(program, "u_mvp");
         let u_flip_v = gl.get_uniform_location(program, "u_flip_v");
         let u_tex = gl.get_uniform_location(program, "u_tex");
@@ -1070,6 +1434,9 @@ impl Gl3dPipeline {
             ring_uploaded_used: 0,
             region_tex,
             region_cached: None,
+            capture_fbo,
+            capture_tex,
+            capture_tex_size: None,
             u_mvp,
             u_flip_v,
             u_tex,
@@ -1357,6 +1724,91 @@ impl Gl3dPipeline {
         }
     }
 
+    /// Drag-and-drop icon overlay: raw surface texture drawn in screen space
+    /// with pixel-accurate position and rotation (for the springy wobble).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_dnd_icon(
+        &mut self,
+        gl: &glow::Context,
+        tex_id: u32,
+        pos: (f32, f32),
+        size: (f32, f32),
+        angle: f32,
+        win_size: Size<i32, Physical>,
+        is_tty: bool,
+    ) {
+        if win_size.w <= 0 || win_size.h <= 0 || size.0 <= 0.0 || size.1 <= 0.0 {
+            return;
+        }
+        let Some(nz) = std::num::NonZeroU32::new(tex_id) else {
+            return;
+        };
+        let w = win_size.w as f32;
+        let h = win_size.h as f32;
+        let y_sign = if is_tty { 1.0_f32 } else { -1.0_f32 };
+        let flip_v = if is_tty { 0.0_f32 } else { 1.0_f32 };
+
+        let cx = pos.0 + size.0 * 0.5;
+        let cy = pos.1 + size.1 * 0.5;
+        let ndc_x = (2.0 * cx / w) - 1.0;
+        let ndc_y = y_sign * ((2.0 * cy / h) - 1.0);
+        let hw = size.0 * 0.5;
+        let hh = size.1 * 0.5;
+        let sx = hw / QUAD_HALF_W;
+        let sy = hh / QUAD_HALF_H;
+        let (sin, cos) = angle.sin_cos();
+        let c0 = Vec4::new(
+            (2.0 / w) * sx * cos,
+            y_sign * (2.0 / h) * sx * sin,
+            0.0,
+            0.0,
+        );
+        let c1 = Vec4::new(
+            -(2.0 / w) * sy * sin,
+            y_sign * (2.0 / h) * sy * cos,
+            0.0,
+            0.0,
+        );
+        let c2 = Vec4::new(0.0, 0.0, 1.0, 0.0);
+        let c3 = Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let mvp = Mat4::from_cols(c0, c1, c2, c3);
+
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+            gl.viewport(0, 0, win_size.w, win_size.h);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(nz)));
+            if let Some(ref loc) = self.u_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(ref loc) = self.u_flip_v {
+                gl.uniform_1_f32(Some(loc), flip_v);
+            }
+            if let Some(ref loc) = self.u_mvp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &mvp.to_cols_array());
+            }
+            if let Some(ref loc) = self.u_mode {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
+            if let Some(ref loc) = self.u_alpha {
+                gl.uniform_1_f32(Some(loc), 1.0);
+            }
+            if let Some(ref loc) = self.u_uv_rect {
+                gl.uniform_4_f32_slice(Some(loc), &[0.0, 0.0, 1.0, 1.0]);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
+    }
+
     /// Ring menu overlay: dim scrim + CPU-rasterized radial menu centered on
     /// the output. Drawn into the presented frame before `frame.finish()`
     /// (like the HUD) so it is not part of offscreen screenshots/recordings.
@@ -1516,6 +1968,22 @@ impl Gl3dPipeline {
     }
 }
 
+pub(crate) fn prepare_dnd_icon(
+    renderer: &mut GlowRenderer,
+    surface: &WlSurface,
+    cache: &mut Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    origin: &mut (f64, f64),
+    dirty: &mut bool,
+) -> bool {
+    if !surface.alive() {
+        return false;
+    }
+    match render_surface_to_tex2d(renderer, surface, cache, origin, dirty, false) {
+        Ok(Some(_)) => cache.is_some(),
+        _ => false,
+    }
+}
+
 fn render_surface_to_tex2d(
     renderer: &mut GlowRenderer,
     surface: &WlSurface,
@@ -1668,21 +2136,43 @@ struct DrawCall {
     aspect: f32,
 }
 
-pub(crate) fn read_fbo_rgba(
+/// Scaled screen capture: GPU-blits the offscreen texture into a
+/// destination-sized FBO and reads that back.
+pub(crate) fn read_fbo_rgba_scaled(
     renderer: &mut GlowRenderer,
     pipeline: &mut Gl3dPipeline,
     target_tex_id: u32,
-    w: i32,
-    h: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
 ) -> Option<Vec<u8>> {
-    if w <= 0 || h <= 0 {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
         return None;
     }
     let native_target = glow::NativeTexture(std::num::NonZeroU32::new(target_tex_id)?);
-    let row_bytes = (w * 4) as usize;
-    let mut raw = vec![0u8; row_bytes * h as usize];
+    let native_capture = glow::NativeTexture(pipeline.capture_tex.0);
+    let mut raw = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
 
     let res = renderer.with_context(|gl| unsafe {
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(pipeline.capture_tex));
+        if pipeline.capture_tex_size != Some((dst_w, dst_h)) {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                dst_w,
+                dst_h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            pipeline.capture_tex_size = Some((dst_w, dst_h));
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.fbo));
         gl.framebuffer_texture_2d(
             glow::FRAMEBUFFER,
@@ -1692,17 +2182,42 @@ pub(crate) fn read_fbo_rgba(
             0,
         );
         pipeline.fbo_attached_tex = Some(target_tex_id);
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.capture_fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(native_capture),
+            0,
+        );
+
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(pipeline.fbo));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pipeline.capture_fbo));
+        gl.blit_framebuffer(
+            0,
+            0,
+            src_w,
+            src_h,
+            0,
+            0,
+            dst_w,
+            dst_h,
+            glow::COLOR_BUFFER_BIT,
+            glow::LINEAR,
+        );
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.capture_fbo));
         gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
         gl.read_pixels(
             0,
             0,
-            w,
-            h,
+            dst_w,
+            dst_h,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(Some(&mut raw)),
         );
-        // PACK_ALIGNMENT is global GL state; restore the default.
         gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     });
@@ -1710,11 +2225,6 @@ pub(crate) fn read_fbo_rgba(
     if res.is_err() {
         return None;
     }
-
-    // No axis flip: smithay renders the offscreen texture in display
-    // order, so glReadPixels rows/columns already match the presented
-    // frame on both backends. (The vertical flip previously applied on
-    // the winit path left winit screenshots/recordings upside-down.)
     Some(raw)
 }
 

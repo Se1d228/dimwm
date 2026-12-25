@@ -9,14 +9,15 @@ use smithay::{
             AbsolutePositionEvent, Axis, ButtonState, InputEvent, InputTime, KeyState,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
-        renderer::{glow::GlowRenderer, utils::on_commit_buffer_handler, ImportDma},
+        renderer::{gles::GlesTexture, glow::GlowRenderer, utils::on_commit_buffer_handler, ImportDma},
         session::{libseat::LibSeatSession, Session},
         winit::WinitGraphicsBackend,
     },
     desktop::{utils::under_from_surface_tree, WindowSurfaceType},
     input::{
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         keyboard::{FilterResult, Keysym, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+        pointer::{AxisFrame, ButtonEvent, Focus, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -32,7 +33,7 @@ use smithay::{
             DisplayHandle, Resource,
         },
     },
-    utils::{Logical, Physical, Point, Size, SERIAL_COUNTER},
+    utils::{Buffer as BufferCoord, Logical, Physical, Point, Serial, Size, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{with_states, CompositorClientState, CompositorHandler, CompositorState},
@@ -213,6 +214,15 @@ pub(crate) struct State {
     pub start_time: Instant,
     pub ring_menu: RingMenu,
     ring_slider_drag: Option<usize>,
+    pub dnd_icon: Option<WlSurface>,
+    pub dnd_icon_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    pub dnd_icon_origin: (f64, f64),
+    pub dnd_icon_dirty: bool,
+    pub dnd_icon_pos: (f32, f32),
+    pub dnd_icon_vel: (f32, f32),
+    pub dnd_icon_angle: f32,
+    pub dnd_icon_ang_vel: f32,
+    dnd_icon_physics_ready: bool,
 }
 
 impl State {
@@ -337,7 +347,88 @@ impl State {
             start_time: Instant::now(),
             ring_menu: RingMenu::new(),
             ring_slider_drag: None,
+            dnd_icon: None,
+            dnd_icon_cache: None,
+            dnd_icon_origin: (0.0, 0.0),
+            dnd_icon_dirty: false,
+            dnd_icon_pos: (0.0, 0.0),
+            dnd_icon_vel: (0.0, 0.0),
+            dnd_icon_angle: 0.0,
+            dnd_icon_ang_vel: 0.0,
+            dnd_icon_physics_ready: false,
         }
+    }
+
+    /// Springy dangling motion for the drag-and-drop icon. The icon is
+    /// attached to the cursor with an underdamped spring and swings/tilts
+    /// based on its lag and velocity instead of snapping rigidly to the
+    /// cursor.
+    pub fn step_dnd_icon(&mut self, dt: f32) {
+        if self.dnd_icon.is_none() {
+            self.dnd_icon_physics_ready = false;
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.033);
+        if dt <= 0.0 {
+            return;
+        }
+        let (iw, ih) = self
+            .dnd_icon_cache
+            .as_ref()
+            .map(|(sz, _)| (sz.w.max(1) as f32, sz.h.max(1) as f32))
+            .unwrap_or((48.0, 48.0));
+        let win = self.backend.size();
+        let max_x = (win.w.max(1) as f32 - iw).max(0.0);
+        let max_y = (win.h.max(1) as f32 - ih).max(0.0);
+        let target = (
+            (self.cursor_pos.0 as f32 + 12.0).clamp(0.0, max_x),
+            (self.cursor_pos.1 as f32 + 12.0).clamp(0.0, max_y),
+        );
+        if !self.dnd_icon_physics_ready {
+            self.dnd_icon_pos = target;
+            self.dnd_icon_vel = (0.0, 0.0);
+            self.dnd_icon_angle = 0.0;
+            self.dnd_icon_ang_vel = 0.0;
+            self.dnd_icon_physics_ready = true;
+            return;
+        }
+
+        // Underdamped 2D spring (slightly bouncy pendulum-like follow).
+        let k = 280.0_f32;
+        let damp = 14.0_f32;
+        let ax = (target.0 - self.dnd_icon_pos.0) * k - self.dnd_icon_vel.0 * damp;
+        let ay = (target.1 - self.dnd_icon_pos.1) * k - self.dnd_icon_vel.1 * damp;
+        self.dnd_icon_vel.0 += ax * dt;
+        self.dnd_icon_vel.1 += ay * dt;
+        self.dnd_icon_pos.0 += self.dnd_icon_vel.0 * dt;
+        self.dnd_icon_pos.1 += self.dnd_icon_vel.1 * dt;
+
+        // Bounce softly off screen edges.
+        if self.dnd_icon_pos.0 < 0.0 {
+            self.dnd_icon_pos.0 = 0.0;
+            self.dnd_icon_vel.0 = self.dnd_icon_vel.0.abs() * 0.35;
+        } else if self.dnd_icon_pos.0 > max_x {
+            self.dnd_icon_pos.0 = max_x;
+            self.dnd_icon_vel.0 = -self.dnd_icon_vel.0.abs() * 0.35;
+        }
+        if self.dnd_icon_pos.1 < 0.0 {
+            self.dnd_icon_pos.1 = 0.0;
+            self.dnd_icon_vel.1 = self.dnd_icon_vel.1.abs() * 0.35;
+        } else if self.dnd_icon_pos.1 > max_y {
+            self.dnd_icon_pos.1 = max_y;
+            self.dnd_icon_vel.1 = -self.dnd_icon_vel.1.abs() * 0.35;
+        }
+
+        // Swing angle follows the spring lag/velocity, with its own damped
+        // spring for the wobble.
+        let lag_x = self.dnd_icon_pos.0 - target.0;
+        let desired_angle =
+            (-lag_x * 0.010 - self.dnd_icon_vel.0 * 0.0045).clamp(-0.65, 0.65);
+        let ang_acc = (desired_angle - self.dnd_icon_angle) * 170.0
+            - self.dnd_icon_ang_vel * 12.0;
+        self.dnd_icon_ang_vel += ang_acc * dt;
+        self.dnd_icon_angle =
+            (self.dnd_icon_angle + self.dnd_icon_ang_vel * dt).clamp(-0.85, 0.85);
     }
 
     pub fn start_autostart(&self) {
@@ -2057,6 +2148,14 @@ impl CompositorHandler for State {
             root = parent;
         }
 
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| icon == surface || icon == &root)
+        {
+            self.dnd_icon_dirty = true;
+        }
+
         if let Some(win) = self
             .windows
             .iter_mut()
@@ -2314,7 +2413,62 @@ impl SelectionHandler for State {
     type SelectionUserData = ();
 }
 
-impl WaylandDndGrabHandler for State {}
+impl DndGrabHandler for State {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+        self.dnd_icon = None;
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = false;
+        self.dnd_icon_physics_ready = false;
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.dnd_icon = None;
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = false;
+        self.dnd_icon_physics_ready = false;
+    }
+}
+
+impl WaylandDndGrabHandler for State {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = true;
+        self.dnd_icon_physics_ready = false;
+        self.dnd_icon = icon.clone();
+        if let Some(ref icon) = icon {
+            self.output.enter(icon);
+        }
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                let grab =
+                    DnDGrab::new_pointer(&self.display_handle, start_data, source, seat.clone());
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            _ => source.cancel(),
+        }
+    }
+}
 
 impl DataDeviceHandler for State {
     fn data_device_state(&mut self) -> &mut DataDeviceState {

@@ -38,6 +38,14 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
   - Mouse: hold `Mod` and drag with LMB (`move_freehand`) to move a window in the camera plane; RMB drag orbits it around the camera (`move_orbit`); MMB drag rotates freely; side buttons rotate Y/X; `Mod + Z/X/C` + mouse move rotate around Y/X/Z; `Mod` alone + mouse move controls the camera. These live in `mouse_bind = ...` lines in the config.
   - Keyboard: focused window can be moved with `Mod + Ctrl + arrows` (`move_window_left/right/up/down`) and `Mod + Ctrl + PageUp/PageDown` (`move_window_forward/back`); rebind or use `move_window_*` action names as needed. Also `Mod + Shift + wheel` moves the hovered/focused window forward/back, while `Mod + wheel` moves the camera.
 
+- Recording (`Mod + R` / `Mod + Shift + P` pause) settings:
+  ```toml
+  record_resolution = [0, 0]     # [0, 0] = native output resolution
+  record_fps = 0                  # 0 = compositor fps capped at 60
+  record_audio = true             # system audio from default PulseAudio/PipeWire sink monitor
+  ```
+  Capture is GPU-scaled to the chosen resolution before readback/encoding, so lower resolutions/fps reduce recording lag a lot. Audio is muxed as AAC; if no sink monitor is available it falls back to video-only. Pause freezes both video and audio capture to keep them in sync.
+
 - Media keys are bound by default: `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` -> `volume_up` / `volume_down` / `volume_mute`, and `XF86MonBrightnessUp` / `XF86MonBrightnessDown` -> `brightness_up` / `brightness_down`. They work through `pactl` (or `wpctl`) and `brightnessctl` (or `/sys/class/backlight` fallback) and can be rebound like any other action.
 
 the background fragment shader can declare these uniforms: `u_time`, `u_resolution`, `u_cam_pos`, `u_cam_yaw`, `u_cam_pitch`, `u_cam_dist`, `u_y_sign`, plus camera movement: `u_cam_vel` (vec3 velocity, units/sec), `u_cam_speed` / `u_move_speed` (float, its length), `u_cam_ang_vel` (vec2 yaw/pitch rates, rad/sec) and `u_cam_dist_vel` (float zoom rate). Shaders using `u_time` or the movement uniforms redraw every frame; others are cached and only re-render when the camera moves.
@@ -62,6 +70,8 @@ dimwm has quite some advantages over other wms:
 - low-ish ram usage: from usage experience on my pc with arch linux and 16gb total ram, dimwm idles at about 680 to 900 megabytes of used ram.
 
 - super easy to rice: dimwm uses a toml format with keybind formats defined by `bind = MODS, KEY, ACTION`. due to relying on mouse controls heavily in a lot of places, dimwm allows you to change the mouse-based controls too! (haven't seen this in other wms i used)
+
+- Wayland drag & drop works between clients (files/text), including a drag icon that follows the cursor.
 
 
 ## what it lacks

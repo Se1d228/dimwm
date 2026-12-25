@@ -170,6 +170,11 @@ pub(crate) struct Config {
     pub binds: Vec<Keybind>,
     pub mouse_binds: Vec<MouseBind>,
     pub autostart: Vec<String>,
+    /// Recording target resolution; (0, 0) follows the output resolution.
+    pub record_resolution: (i32, i32),
+    /// Recording framerate; 0 follows the compositor fps capped at 60.
+    pub record_fps: u32,
+    pub record_audio: bool,
 }
 
 impl Default for Config {
@@ -304,6 +309,14 @@ bg_color = "#101018"
 #   autostart = ["waybar", "mako"]
 # autostart = "swaybg -i ~/wallpaper.png"
 autostart = []
+
+# Screen recording (Mod + R) settings.
+# record_resolution = [W, H] scales the recording; [0, 0] = native output size.
+# record_fps = 0 uses compositor fps capped at 60; lower values reduce CPU load.
+# record_audio = true records system sound from the default PulseAudio/PipeWire sink monitor.
+record_resolution = [0, 0]
+record_fps = 0
+record_audio = true
 
 # 3D mouse bindings: mouse_bind = MODS, BUTTON, ACTION
 # Buttons: none, lmb, rmb, mmb, side1, side2
@@ -566,6 +579,15 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
         additions.push(
             "# Commands launched once when dimwm starts (repeat or use a list)\n\
              autostart = []"
+                .to_string(),
+        );
+    }
+    if !root_has_key(existing, "record_resolution") && !root_has_key(existing, "record_size") {
+        additions.push(
+            "# Screen recording settings\n\
+             record_resolution = [0, 0]\n\
+             record_fps = 0\n\
+             record_audio = true"
                 .to_string(),
         );
     }
@@ -868,6 +890,24 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
                     }
                 }
             }
+            "record_resolution" | "record_size" | "recording_resolution" => {
+                if let Some((w, h)) = parse_int_pair(unquoted) {
+                    if w <= 0 || h <= 0 {
+                        cfg.record_resolution = (0, 0);
+                    } else {
+                        cfg.record_resolution = (w.clamp(160, 3840), h.clamp(120, 2160));
+                    }
+                }
+            }
+            "record_fps" | "record_framerate" | "recording_fps" => {
+                if let Ok(n) = unquoted.parse::<u32>() {
+                    cfg.record_fps = if n == 0 { 0 } else { n.clamp(1, 60) };
+                }
+            }
+            "record_audio" | "recording_audio" => {
+                let v = unquoted.to_ascii_lowercase();
+                cfg.record_audio = matches!(v.as_str(), "true" | "yes" | "on" | "1");
+            }
             "autostart" | "exec_on_start" | "startup" => {
                 if val.starts_with('[') && !val.trim_end().ends_with(']') {
                     autostart_multiline = Some(val.to_string());
@@ -958,6 +998,9 @@ impl Config {
             binds: Vec::new(),
             mouse_binds: Vec::new(),
             autostart: Vec::new(),
+            record_resolution: (0, 0),
+            record_fps: 0,
+            record_audio: true,
         }
     }
 
@@ -1483,6 +1526,27 @@ autostart = [
                 "fifth".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parses_recording_settings() {
+        let cfg = parse_config(
+            "record_resolution = [1600, 900]\nrecord_fps = 24\nrecord_audio = false\n",
+            std::path::Path::new("/tmp"),
+        );
+        assert_eq!(cfg.record_resolution, (1600, 900));
+        assert_eq!(cfg.record_fps, 24);
+        assert!(!cfg.record_audio);
+        let defaults = parse_config("", std::path::Path::new("/tmp"));
+        assert_eq!(defaults.record_resolution, (0, 0));
+        assert_eq!(defaults.record_fps, 0);
+        let cfg_native = parse_config(
+            "record_resolution = [0, 0]\nrecord_fps = 0\nrecord_audio = yes\n",
+            std::path::Path::new("/tmp"),
+        );
+        assert_eq!(cfg_native.record_resolution, (0, 0));
+        assert_eq!(cfg_native.record_fps, 0);
+        assert!(cfg_native.record_audio);
     }
 
     #[test]
