@@ -114,6 +114,16 @@ impl ActiveBackend {
     pub fn is_tty(&self) -> bool {
         matches!(self, ActiveBackend::Tty { .. })
     }
+
+    pub fn waiting_for_vblank(&self) -> bool {
+        matches!(
+            self,
+            ActiveBackend::Tty {
+                waiting_for_vblank: true,
+                ..
+            }
+        )
+    }
 }
 
 enum RaycastHit {
@@ -202,6 +212,7 @@ pub(crate) struct State {
     pub running: bool,
     pub start_time: Instant,
     pub ring_menu: RingMenu,
+    ring_slider_drag: Option<usize>,
 }
 
 impl State {
@@ -325,6 +336,7 @@ impl State {
             running: true,
             start_time: Instant::now(),
             ring_menu: RingMenu::new(),
+            ring_slider_drag: None,
         }
     }
 
@@ -949,8 +961,14 @@ impl State {
                 if self.region_screenshot_active {
                     self.cancel_region_screenshot();
                 }
+                self.ring_slider_drag = None;
                 self.ring_menu.toggle();
             }
+            Action::VolumeUp => ring::step_audio(&self.socket_name, 5),
+            Action::VolumeDown => ring::step_audio(&self.socket_name, -5),
+            Action::VolumeMute => ring::trigger_audio_toggle(&self.socket_name),
+            Action::BrightnessUp => ring::step_brightness(&self.socket_name, 5),
+            Action::BrightnessDown => ring::step_brightness(&self.socket_name, -5),
             Action::Exit => {
                 self.running = false;
             }
@@ -1291,9 +1309,19 @@ impl State {
         self.update_focus();
     }
 
+    fn update_ring_slider_drag(&mut self) {
+        let Some(idx) = self.ring_slider_drag else { return };
+        let win_size = self.backend.size();
+        let cursor = self.cursor_pos;
+        if let Some(frac) = self.ring_menu.slider_fraction_at(idx, cursor, win_size) {
+            self.ring_menu.preview_slider(idx, frac);
+        }
+    }
+
     fn handle_ring_button(&mut self, code: u32, state: ButtonState) {
         if state == ButtonState::Pressed {
             self.swallowed_buttons.insert(code);
+            self.ring_slider_drag = None;
             let left = code == 0x110;
             let right = code == 0x111;
             let middle = code == 0x112;
@@ -1307,6 +1335,11 @@ impl State {
                 if let Some(RingHit::Ring1(idx)) = hit {
                     if self.ring_menu.tray_service_for(idx).is_some() {
                         self.ring_menu.send_tray_click(&RingHit::Ring1(idx), true, self.cursor_pos);
+                        return;
+                    }
+                    if self.ring_menu.slider_kind(idx) == Some(ring::RingSliderKind::Audio) {
+                        ring::trigger_audio_toggle(&self.socket_name);
+                        self.ring_menu.mark_dirty();
                         return;
                     }
                 }
@@ -1335,10 +1368,10 @@ impl State {
                     }
                 }
                 RingHit::Ring1(idx) => {
-                    let (kind, title) = {
+                    let kind = {
                         let Some(view) = self.ring_menu.view.as_ref() else { return };
                         let Some(entry) = view.ring1.get(idx) else { return };
-                        (entry.kind.clone(), entry.title.clone())
+                        entry.kind.clone()
                     };
                     match kind {
                         ring::Ring1Kind::Tray { .. } => {
@@ -1355,10 +1388,17 @@ impl State {
                                 self.ring_menu.close();
                             }
                         }
-                        ring::Ring1Kind::Audio => {
+                        ring::Ring1Kind::Audio | ring::Ring1Kind::Brightness => {
                             if left {
-                                ring::trigger_audio_toggle(&self.socket_name);
-                                let _ = title;
+                                if let Some(frac) = self
+                                    .ring_menu
+                                    .slider_fraction_at(idx, self.cursor_pos, win_size)
+                                {
+                                    self.ring_menu.preview_slider(idx, frac);
+                                    if self.ring_menu.slider_kind(idx).is_some() {
+                                        self.ring_slider_drag = Some(idx);
+                                    }
+                                }
                             }
                         }
                         ring::Ring1Kind::Battery => {}
@@ -1418,6 +1458,11 @@ impl State {
                 }
             }
         } else {
+            if code == 0x110 {
+                if let Some(idx) = self.ring_slider_drag.take() {
+                    self.ring_menu.commit_slider(idx, &self.socket_name);
+                }
+            }
             self.swallowed_buttons.remove(&code);
             self.held_buttons.remove(&code);
         }
@@ -1448,6 +1493,7 @@ impl State {
             self.cursor_pos.1 =
                 (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
         }
+        self.update_ring_slider_drag();
         return;
     }
     if self.active_mouse_action().is_none() && size.w > 0 && size.h > 0 {
@@ -1483,6 +1529,7 @@ InputEvent::PointerMotionAbsolute { event } => {
             self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
             self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
         }
+        self.update_ring_slider_drag();
         return;
     }
     if self.active_mouse_action().is_none() {
@@ -1530,6 +1577,9 @@ InputEvent::PointerMotionAbsolute { event } => {
         if self.ring_menu.open {
             self.handle_ring_button(code, state);
             return;
+        }
+        if state == ButtonState::Released {
+            self.ring_slider_drag = None;
         }
 
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1773,8 +1823,15 @@ InputEvent::PointerMotionAbsolute { event } => {
                                         .binds
                                         .iter()
                                         .find(|b| {
-                                            b.action == Action::RingMenu
-                                                && b.mods == cur_mods
+                                            matches!(
+                                                b.action,
+                                                Action::RingMenu
+                                                    | Action::VolumeUp
+                                                    | Action::VolumeDown
+                                                    | Action::VolumeMute
+                                                    | Action::BrightnessUp
+                                                    | Action::BrightnessDown
+                                            ) && b.mods == cur_mods
                                                 && b.keysym == sym
                                         })
                                     {
@@ -1782,6 +1839,7 @@ InputEvent::PointerMotionAbsolute { event } => {
                                         return FilterResult::Intercept(());
                                     }
                                     if sym == Keysym::Escape {
+                                        state.ring_slider_drag = None;
                                         if state.ring_menu.app_menu_open {
                                             state.ring_menu.set_app_menu_open(false);
                                         } else {

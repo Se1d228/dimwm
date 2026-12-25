@@ -1870,8 +1870,17 @@ pub(crate) fn render_3d_offscreen(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let buf_size: Size<i32, BufferCoord> = (win_size.w, win_size.h).into();
     let mut draw_calls = Vec::with_capacity(windows.len() + popups.len() + layers.len());
+    // A theater-fullscreen window covers the whole viewport; while it is on
+    // screen we can skip the expensive animated background shader and any
+    // windows fully hidden behind it.
+    let fullscreen_cover = windows
+        .iter()
+        .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
 
     for win in windows.iter_mut() {
+        if fullscreen_cover && !win.is_fullscreen {
+            continue;
+        }
         let alpha = win.alpha();
         let (world_pos, rot, scale) = win.transform_parts(cam_dist, elapsed_secs);
         let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
@@ -2093,21 +2102,22 @@ pub(crate) fn render_3d_offscreen(
     // output until the camera, size or shader itself changes; cache its
     // quarter-res render and only re-blit it (the expensive fbm/noise
     // fragment pass is skipped). Time-based shaders always redraw.
-    let bg_needs_draw = match pipeline.bg_shader {
-        Some(ref bg) if bg.uses_time || bg.uses_cam_speed => true,
-        Some(_) => !pipeline.bg_cache_key.as_ref().is_some_and(|k| {
-            k.matches(
-                bg_buf_size.w,
-                bg_buf_size.h,
-                pipeline.bg_generation,
-                cam_yaw,
-                cam_pitch,
-                cam_dist,
-                cam_pos,
-            )
-        }),
-        None => false,
-    };
+    let bg_needs_draw = !fullscreen_cover
+        && match pipeline.bg_shader {
+            Some(ref bg) if bg.uses_time || bg.uses_cam_speed => true,
+            Some(_) => !pipeline.bg_cache_key.as_ref().is_some_and(|k| {
+                k.matches(
+                    bg_buf_size.w,
+                    bg_buf_size.h,
+                    pipeline.bg_generation,
+                    cam_yaw,
+                    cam_pitch,
+                    cam_dist,
+                    cam_pos,
+                )
+            }),
+            None => false,
+        };
     if bg_needs_draw {
         pipeline.bg_cache_key = Some(BgCacheKey {
             w: bg_buf_size.w,
@@ -2139,7 +2149,8 @@ pub(crate) fn render_3d_offscreen(
             pipeline.fbo_attached_tex = Some(target_tex_id);
         }
 
-        if let Some(ref bg) = pipeline.bg_shader {
+        if !fullscreen_cover && pipeline.bg_shader.is_some() {
+            let bg = pipeline.bg_shader.as_ref().unwrap();
             if bg_needs_draw {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pipeline.bg_fbo));
             let Some(nz_bg) = bg_tex_id.and_then(std::num::NonZeroU32::new) else { gl.bind_framebuffer(glow::FRAMEBUFFER, None); return; };

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -54,6 +54,7 @@ pub(crate) struct TrayItem {
     pub title: String,
     pub status: String,
     pub icon_name: Option<String>,
+    pub icon_theme_path: Option<String>,
     pub pixmap: Option<RgbaIcon>,
 }
 
@@ -100,10 +101,17 @@ pub(crate) struct BatteryInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BrightnessInfo {
+    pub available: bool,
+    pub percent: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SystemData {
     pub tray: Vec<TrayItem>,
     pub network: NetworkInfo,
     pub audio: AudioInfo,
+    pub brightness: BrightnessInfo,
     pub battery: BatteryInfo,
 }
 
@@ -137,53 +145,95 @@ pub(crate) struct RingMonitor {
     data: Arc<Mutex<SystemData>>,
     version: Arc<AtomicU64>,
     tray_tx: Sender<TrayCommand>,
+    active: Arc<AtomicBool>,
+    wake_poll: Sender<()>,
 }
 
 impl RingMonitor {
     pub fn start() -> Self {
         let data = Arc::new(Mutex::new(SystemData::default()));
         let version = Arc::new(AtomicU64::new(0));
+        let active = Arc::new(AtomicBool::new(false));
         let (tray_tx, tray_rx) = mpsc::channel();
+        let (wake_poll, poll_rx) = mpsc::channel::<()>();
 
         {
             let data = data.clone();
             let version = version.clone();
-            thread::spawn(move || loop {
-                let network = poll_network();
-                let audio = poll_audio();
-                let battery = poll_battery();
-                let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-                let mut changed = false;
-                if guard.network != network {
-                    guard.network = network;
-                    changed = true;
+            let active = active.clone();
+            thread::spawn(move || {
+                let mut first = true;
+                loop {
+                    if !first && !active.load(Ordering::Acquire) {
+                        // Ring menu is closed: avoid spawning nmcli/pactl/etc.
+                        // during games or idle desktop use. Block until opened.
+                        match poll_rx.recv() {
+                            Ok(()) => {}
+                            Err(_) => return,
+                        }
+                        while poll_rx.try_recv().is_ok() {}
+                        if !active.load(Ordering::Acquire) {
+                            continue;
+                        }
+                    }
+                    first = false;
+                    let network = poll_network();
+                    let audio = poll_audio();
+                    let brightness = poll_brightness();
+                    let battery = poll_battery();
+                    let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut changed = false;
+                    if guard.network != network {
+                        guard.network = network;
+                        changed = true;
+                    }
+                    if guard.audio != audio {
+                        guard.audio = audio;
+                        changed = true;
+                    }
+                    if guard.brightness != brightness {
+                        guard.brightness = brightness;
+                        changed = true;
+                    }
+                    if guard.battery != battery {
+                        guard.battery = battery;
+                        changed = true;
+                    }
+                    drop(guard);
+                    if changed {
+                        version.fetch_add(1, Ordering::Release);
+                    }
+                    match poll_rx.recv_timeout(Duration::from_millis(1200)) {
+                        Ok(()) => {
+                            while poll_rx.try_recv().is_ok() {}
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
                 }
-                if guard.audio != audio {
-                    guard.audio = audio;
-                    changed = true;
-                }
-                if guard.battery != battery {
-                    guard.battery = battery;
-                    changed = true;
-                }
-                drop(guard);
-                if changed {
-                    version.fetch_add(1, Ordering::Release);
-                }
-                thread::sleep(Duration::from_millis(1000));
             });
         }
 
         {
             let data = data.clone();
             let version = version.clone();
-            thread::spawn(move || tray_thread(data, version, tray_rx));
+            let active = active.clone();
+            thread::spawn(move || tray_thread(data, version, tray_rx, active));
         }
 
         Self {
             data,
             version,
             tray_tx,
+            active,
+            wake_poll,
+        }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let was = self.active.swap(active, Ordering::AcqRel);
+        if active && !was {
+            let _ = self.wake_poll.send(());
         }
     }
 
@@ -323,6 +373,47 @@ fn poll_audio() -> AudioInfo {
     AudioInfo::default()
 }
 
+fn poll_brightness() -> BrightnessInfo {
+    if let Some(out) = command_output("brightnessctl", &["-m"]) {
+        let fields: Vec<&str> = out.trim().split(',').collect();
+        if fields.len() >= 4 {
+            if let (Ok(cur), Ok(max)) = (
+                fields[2].trim().parse::<f32>(),
+                fields[3].trim().parse::<f32>(),
+            ) {
+                if max > 0.0 {
+                    return BrightnessInfo {
+                        available: true,
+                        percent: ((cur / max) * 100.0).round().clamp(0.0, 100.0) as i32,
+                    };
+                }
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir("/sys/class/backlight") else {
+        return BrightnessInfo::default();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(cur) = read_trimmed(&path.join("brightness")).and_then(|s| s.parse::<f32>().ok())
+        else {
+            continue;
+        };
+        let Some(max) = read_trimmed(&path.join("max_brightness"))
+            .and_then(|s| s.parse::<f32>().ok())
+        else {
+            continue;
+        };
+        if max > 0.0 {
+            return BrightnessInfo {
+                available: true,
+                percent: ((cur / max) * 100.0).round().clamp(0.0, 100.0) as i32,
+            };
+        }
+    }
+    BrightnessInfo::default()
+}
+
 fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
@@ -369,7 +460,87 @@ fn poll_battery() -> BatteryInfo {
 // StatusNotifierItem tray (zbus, background thread)
 // ---------------------------------------------------------------------------
 
-fn tray_thread(data: Arc<Mutex<SystemData>>, version: Arc<AtomicU64>, rx: Receiver<TrayCommand>) {
+struct SniWatcher {
+    items: Arc<Mutex<Vec<String>>>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl SniWatcher {
+    fn register_status_notifier_item(
+        &self,
+        service: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let raw = service.trim();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let entry = if raw.starts_with('/') {
+            let Some(sender) = header.sender() else {
+                return Err(zbus::fdo::Error::Failed("missing sender".into()));
+            };
+            format!("{sender}{raw}")
+        } else if raw.contains('/') {
+            raw.to_string()
+        } else {
+            format!("{raw}/StatusNotifierItem")
+        };
+        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|e| e == &entry) {
+            guard.push(entry);
+        }
+        Ok(())
+    }
+
+    fn register_status_notifier_host(&self, _service: String) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn registered_status_notifier_items(&self) -> Vec<String> {
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[zbus(property)]
+    fn is_status_notifier_host_registered(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn protocol_version(&self) -> i32 {
+        0
+    }
+}
+
+fn setup_sni_watcher(conn: &Connection) -> Option<Arc<Mutex<Vec<String>>>> {
+    if conn.request_name("org.kde.StatusNotifierWatcher").is_err() {
+        // Another watcher already owns the name; act as a host against it.
+        return None;
+    }
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let watcher = SniWatcher {
+        items: items.clone(),
+    };
+    if conn
+        .object_server()
+        .at("/StatusNotifierWatcher", watcher)
+        .is_ok()
+    {
+        Some(items)
+    } else {
+        None
+    }
+}
+
+fn tray_thread(
+    data: Arc<Mutex<SystemData>>,
+    version: Arc<AtomicU64>,
+    rx: Receiver<TrayCommand>,
+    active: Arc<AtomicBool>,
+) {
     loop {
         let conn = match Connection::session() {
             Ok(c) => c,
@@ -381,7 +552,8 @@ fn tray_thread(data: Arc<Mutex<SystemData>>, version: Arc<AtomicU64>, rx: Receiv
                 continue;
             }
         };
-        run_tray(&conn, &data, &version, &rx);
+        let local_items = setup_sni_watcher(&conn);
+        run_tray(&conn, &data, &version, &rx, &active, local_items.as_ref());
         thread::sleep(Duration::from_millis(500));
         if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
             return;
@@ -394,6 +566,8 @@ fn run_tray(
     data: &Arc<Mutex<SystemData>>,
     version: &Arc<AtomicU64>,
     rx: &Receiver<TrayCommand>,
+    active: &Arc<AtomicBool>,
+    local_items: Option<&Arc<Mutex<Vec<String>>>>,
 ) {
     let Ok(watcher) = Proxy::new(
         conn,
@@ -403,16 +577,21 @@ fn run_tray(
     ) else {
         return;
     };
-    let _: Result<(), _> = watcher.call("RegisterStatusNotifierHost", &("dimwm",));
+    if local_items.is_none() {
+        // We own the watcher service ourselves, so only register as a host
+        // when falling back to an external watcher.
+        let _: Result<(), _> = watcher.call("RegisterStatusNotifierHost", &("dimwm",));
+    }
 
     let mut last_poll = Instant::now() - Duration::from_secs(2);
     loop {
         while let Ok(cmd) = rx.try_recv() {
             handle_tray_command(conn, cmd);
         }
-        if last_poll.elapsed() >= Duration::from_millis(1000) {
+        let is_active = active.load(Ordering::Acquire);
+        if is_active && last_poll.elapsed() >= Duration::from_millis(1000) {
             last_poll = Instant::now();
-            let items = fetch_tray_items(conn, &watcher);
+            let items = fetch_tray_items(conn, &watcher, local_items);
             let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
             if guard.tray != items {
                 guard.tray = items;
@@ -420,7 +599,8 @@ fn run_tray(
                 version.fetch_add(1, Ordering::Release);
             }
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let wait_ms = if is_active { 100 } else { 250 };
+        match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(cmd) => handle_tray_command(conn, cmd),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -456,11 +636,19 @@ fn handle_tray_command(conn: &Connection, cmd: TrayCommand) {
     }
 }
 
-fn fetch_tray_items(conn: &Connection, watcher: &Proxy<'_>) -> Vec<TrayItem> {
-    let mut registered: Vec<String> = watcher
-        .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
-        .unwrap_or_default();
-    if registered.is_empty() {
+fn fetch_tray_items(
+    conn: &Connection,
+    watcher: &Proxy<'_>,
+    local_items: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Vec<TrayItem> {
+    let mut registered: Vec<String> = if let Some(local) = local_items {
+        local.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    } else {
+        watcher
+            .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+            .unwrap_or_default()
+    };
+    if registered.is_empty() && local_items.is_none() {
         if let Ok(val) = watcher.get_property::<OwnedValue>("RegisteredStatusNotifierItems") {
             if let Value::Array(arr) = &*val {
                 for item in arr.inner() {
@@ -510,6 +698,10 @@ fn fetch_tray_items(conn: &Connection, watcher: &Proxy<'_>) -> Vec<TrayItem> {
             .get_property::<String>("IconName")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let icon_theme_path = proxy
+            .get_property::<String>("IconThemePath")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let pixmap = proxy
             .get_property::<OwnedValue>("IconPixmap")
             .ok()
@@ -524,8 +716,16 @@ fn fetch_tray_items(conn: &Connection, watcher: &Proxy<'_>) -> Vec<TrayItem> {
             title,
             status,
             icon_name,
+            icon_theme_path,
             pixmap,
         });
+    }
+    if let Some(local) = local_items {
+        let live: Vec<String> = items
+            .iter()
+            .map(|it| format!("{}{}", it.service, it.path))
+            .collect();
+        *local.lock().unwrap_or_else(|e| e.into_inner()) = live;
     }
     items
 }
@@ -541,8 +741,12 @@ fn parse_icon_pixmap(val: &OwnedValue) -> Option<RgbaIcon> {
         if fields.len() < 3 {
             continue;
         }
-        let width = value_as_i32(&fields[0])?;
-        let height = value_as_i32(&fields[1])?;
+        let Some(width) = value_as_i32(&fields[0]) else {
+            continue;
+        };
+        let Some(height) = value_as_i32(&fields[1]) else {
+            continue;
+        };
         if width <= 0 || height <= 0 {
             continue;
         }
@@ -561,9 +765,25 @@ fn parse_icon_pixmap(val: &OwnedValue) -> Option<RgbaIcon> {
             continue;
         }
         let mut rgba = Vec::with_capacity(need);
-        for px in bytes.chunks_exact(4).take((w * h) as usize) {
-            // SNI IconPixmap is ARGB32 in network byte order.
-            rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+        let pixels = bytes.chunks_exact(4).take((w * h) as usize).collect::<Vec<_>>();
+        // Spec says ARGB32 network order (A,R,G,B), but many toolkits send
+        // native little-endian Qt ARGB32 (B,G,R,A). Guess which byte is the
+        // alpha channel by looking for fully transparent/opaque samples.
+        let first_alpha = pixels
+            .iter()
+            .filter(|px| px[0] == 0 || px[0] == 255)
+            .count();
+        let last_alpha = pixels
+            .iter()
+            .filter(|px| px[3] == 0 || px[3] == 255)
+            .count();
+        let bgra_native = last_alpha > first_alpha;
+        for px in pixels {
+            if bgra_native {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            } else {
+                rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+            }
         }
         let area = w * h;
         if best.as_ref().map_or(true, |(bw, bh, _)| area > *bw * *bh) {
@@ -747,6 +967,18 @@ pub(crate) struct IconCache {
 }
 
 impl IconCache {
+    pub fn resolve_path(&mut self, path: &str) -> Option<Arc<RgbaIcon>> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.icons.get(path) {
+            return hit.clone();
+        }
+        let loaded = load_icon_file(Path::new(path)).map(Arc::new);
+        self.icons.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
     pub fn resolve_name(&mut self, name: &str) -> Option<Arc<RgbaIcon>> {
         if name.is_empty() {
             return None;
@@ -774,43 +1006,62 @@ fn load_icon_file(path: &Path) -> Option<RgbaIcon> {
     })
 }
 
-fn candidate_icon_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut roots = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            let h = PathBuf::from(home);
-            roots.push(h.join(".local/share/icons"));
-            roots.push(h.join(".icons"));
-        }
-    }
-    roots.push(PathBuf::from("/usr/local/share/icons"));
-    roots.push(PathBuf::from("/usr/share/icons"));
-    let theme_sizes = [
-        "48x48/apps",
-        "64x64/apps",
-        "32x32/apps",
-        "128x128/apps",
-        "256x256/apps",
-        "512x512/apps",
-        "48x48",
-        "64x64",
-        "32x32",
-    ];
-    for root in &roots {
-        for theme in ["hicolor", "Adwaita", "breeze", "breeze-dark"] {
-            for size in &theme_sizes {
-                dirs.push(root.join(theme).join(size));
+fn candidate_icon_dirs() -> &'static [PathBuf] {
+    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut roots = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let h = PathBuf::from(home);
+                roots.push(h.join(".local/share/icons"));
+                roots.push(h.join(".icons"));
+                roots.push(h.join(".local/share/flatpak/exports/share/icons"));
             }
         }
-        // Some themes put all apps straight into <theme>/apps.
-        for theme in ["hicolor", "Adwaita", "Papirus", "Papirus-Dark", "breeze", "breeze-dark"] {
-            dirs.push(root.join(theme).join("apps"));
+        roots.push(PathBuf::from("/usr/share/icons"));
+        roots.push(PathBuf::from("/usr/local/share/icons"));
+        roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
+
+        let mut dirs = Vec::new();
+        let sizes = [
+            "48x48", "64x64", "32x32", "128x128", "256x256", "512x512", "96x96", "72x72",
+            "symbolic",
+        ];
+        let categories = ["apps", "status", "devices", "places", "actions", "categories"];
+        for root in &roots {
+            let Ok(themes) = fs::read_dir(root) else {
+                continue;
+            };
+            for theme in themes.flatten() {
+                let theme_path = theme.path();
+                if !theme_path.is_dir() {
+                    continue;
+                }
+                for size in &sizes {
+                    for cat in &categories {
+                        let d = theme_path.join(size).join(cat);
+                        if d.is_dir() {
+                            dirs.push(d);
+                        }
+                    }
+                }
+                // Some themes keep PNGs directly in <theme>/apps or <theme>/48x48.
+                for cat in &categories {
+                    let d = theme_path.join(cat);
+                    if d.is_dir() {
+                        dirs.push(d);
+                    }
+                }
+            }
         }
-    }
-    dirs.push(PathBuf::from("/usr/share/pixmaps"));
-    dirs.push(PathBuf::from("/usr/local/share/pixmaps"));
-    dirs
+        for pix in ["/usr/share/pixmaps", "/usr/local/share/pixmaps"] {
+            let p = PathBuf::from(pix);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        dirs
+    })
 }
 
 fn load_icon_by_name(name: &str) -> Option<RgbaIcon> {
@@ -844,7 +1095,14 @@ pub(crate) enum Ring1Kind {
     Tray { service: Option<String>, path: Option<String>, interface: Option<String> },
     Network,
     Audio,
+    Brightness,
     Battery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingSliderKind {
+    Audio,
+    Brightness,
 }
 
 pub(crate) struct Ring1Entry {
@@ -853,6 +1111,8 @@ pub(crate) struct Ring1Entry {
     pub label: String,
     pub icon: Option<Arc<RgbaIcon>>,
     pub attention: bool,
+    /// 0.0..=1.0 for slider-backed items (audio/brightness).
+    pub slider: Option<f32>,
 }
 
 pub(crate) struct Ring2Entry {
@@ -941,6 +1201,8 @@ pub(crate) struct RingMenu {
     last_window_sig: Vec<(String, Option<String>, bool)>,
     last_cursor: (f64, f64),
     last_win_size: (i32, i32),
+    audio_pending: Option<(i32, Instant)>,
+    brightness_pending: Option<(i32, Instant)>,
     dirty: bool,
 }
 
@@ -966,6 +1228,8 @@ impl RingMenu {
             last_window_sig: Vec::new(),
             last_cursor: (f64::NAN, f64::NAN),
             last_win_size: (0, 0),
+            audio_pending: None,
+            brightness_pending: None,
             dirty: true,
         }
     }
@@ -974,18 +1238,26 @@ impl RingMenu {
         self.open = !self.open;
         self.app_menu_open = false;
         self.app_page = 0;
+        self.audio_pending = None;
+        self.brightness_pending = None;
         self.dirty = true;
         if self.open {
             self.last_minute = i64::MIN;
             self.last_cursor = (f64::NAN, f64::NAN);
             self.last_window_sig.clear();
             self.data_version = self.monitor.version().wrapping_sub(1);
+            self.monitor.set_active(true);
+        } else {
+            self.monitor.set_active(false);
         }
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.app_menu_open = false;
+        self.audio_pending = None;
+        self.brightness_pending = None;
+        self.monitor.set_active(false);
         self.dirty = true;
     }
 
@@ -1026,6 +1298,97 @@ impl RingMenu {
     pub fn scroll_apps(&mut self, delta: i32) {
         if self.app_menu_open {
             self.change_page(if delta > 0 { 1 } else { -1 });
+        }
+    }
+
+    pub fn slider_kind(&self, idx: usize) -> Option<RingSliderKind> {
+        let view = self.view.as_ref()?;
+        match &view.ring1.get(idx)?.kind {
+            Ring1Kind::Audio => Some(RingSliderKind::Audio),
+            Ring1Kind::Brightness => Some(RingSliderKind::Brightness),
+            _ => None,
+        }
+    }
+
+    pub fn slider_fraction_at(
+        &self,
+        idx: usize,
+        cursor: (f64, f64),
+        win_size: Size<i32, Physical>,
+    ) -> Option<f32> {
+        let view = self.view.as_ref()?;
+        let entry = view.ring1.get(idx)?;
+        entry.slider?;
+        let &(px, _) = view.layout.ring1_pos.get(idx)?;
+        let local = local_coords(cursor, win_size.w, win_size.h, view.layout.used);
+        let half_w = view.layout.ring1_item_r * 0.75;
+        if half_w <= 0.0 {
+            return None;
+        }
+        Some(((local.0 - px) / (half_w * 2.0) + 0.5).clamp(0.0, 1.0))
+    }
+
+    pub fn preview_slider(&mut self, idx: usize, fraction: f32) -> bool {
+        let Some(kind) = self.slider_kind(idx) else {
+            return false;
+        };
+        let now = Instant::now();
+        match kind {
+            RingSliderKind::Audio => {
+                let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as i32;
+                let prev = self
+                    .audio_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.audio.volume);
+                self.audio_pending = Some((pct, now));
+                if pct != prev {
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            RingSliderKind::Brightness => {
+                let pct = ((fraction.clamp(0.0, 1.0) * 100.0).round() as i32).clamp(1, 100);
+                let prev = self
+                    .brightness_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.brightness.percent);
+                self.brightness_pending = Some((pct, now));
+                if pct != prev {
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn commit_slider(&mut self, idx: usize, socket_name: &str) {
+        let Some(kind) = self.slider_kind(idx) else {
+            return;
+        };
+        let now = Instant::now();
+        match kind {
+            RingSliderKind::Audio => {
+                let pct = self
+                    .audio_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.audio.volume)
+                    .clamp(0, 100);
+                self.audio_pending = Some((pct, now));
+                trigger_set_audio(pct, socket_name);
+            }
+            RingSliderKind::Brightness => {
+                let pct = self
+                    .brightness_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.brightness.percent)
+                    .clamp(1, 100);
+                self.brightness_pending = Some((pct, now));
+                trigger_set_brightness(pct, socket_name);
+            }
         }
     }
 
@@ -1085,7 +1448,30 @@ impl RingMenu {
         if version != self.data_version {
             self.data_version = version;
             self.data = self.monitor.snapshot();
+            if let Some((pending, _)) = self.audio_pending {
+                if (self.data.audio.volume - pending).abs() <= 2 {
+                    self.audio_pending = None;
+                }
+            }
+            if let Some((pending, _)) = self.brightness_pending {
+                if (self.data.brightness.percent - pending).abs() <= 2 {
+                    self.brightness_pending = None;
+                }
+            }
             self.dirty = true;
+        }
+        let now = Instant::now();
+        if let Some((_, at)) = self.audio_pending {
+            if now.duration_since(at) > Duration::from_millis(1800) {
+                self.audio_pending = None;
+                self.dirty = true;
+            }
+        }
+        if let Some((_, at)) = self.brightness_pending {
+            if now.duration_since(at) > Duration::from_millis(1800) {
+                self.brightness_pending = None;
+                self.dirty = true;
+            }
         }
         let minute = local_minute_id();
         if minute != self.last_minute {
@@ -1128,46 +1514,40 @@ impl RingMenu {
         let (clock, date, _) = local_clock_date();
 
         let mut ring1 = Vec::new();
-        if self.data.tray.is_empty() {
+        for item in &self.data.tray {
+            let theme_path_icon = item.icon_theme_path.as_deref().and_then(|dir| {
+                let name = item.icon_name.as_deref()?;
+                let p = if name.ends_with(".png") {
+                    Path::new(dir).join(name)
+                } else {
+                    Path::new(dir).join(format!("{name}.png"))
+                };
+                self.icons.resolve_path(&p.to_string_lossy())
+            });
+            let icon = theme_path_icon
+                .or_else(|| {
+                    item.icon_name
+                        .as_deref()
+                        .and_then(|n| self.icons.resolve_name(n))
+                })
+                .or_else(|| item.pixmap.as_ref().map(|p| Arc::new(p.clone())));
+            let title = if item.title.is_empty() {
+                "Tray item".to_string()
+            } else {
+                item.title.clone()
+            };
             ring1.push(Ring1Entry {
                 kind: Ring1Kind::Tray {
-                    service: None,
-                    path: None,
-                    interface: None,
+                    service: Some(item.service.clone()),
+                    path: Some(item.path.clone()),
+                    interface: Some(item.interface.clone()),
                 },
-                title: "Tray".to_string(),
-                label: "TRAY".to_string(),
-                icon: None,
-                attention: false,
+                label: short_label(&title, 8),
+                title,
+                icon,
+                attention: item.status.eq_ignore_ascii_case("NeedsAttention"),
+                slider: None,
             });
-        } else {
-            for item in &self.data.tray {
-                let icon = item
-                    .pixmap
-                    .as_ref()
-                    .map(|p| Arc::new(p.clone()))
-                    .or_else(|| {
-                        item.icon_name
-                            .as_deref()
-                            .and_then(|n| self.icons.resolve_name(n))
-                    });
-                let title = if item.title.is_empty() {
-                    "Tray item".to_string()
-                } else {
-                    item.title.clone()
-                };
-                ring1.push(Ring1Entry {
-                    kind: Ring1Kind::Tray {
-                        service: Some(item.service.clone()),
-                        path: Some(item.path.clone()),
-                        interface: Some(item.interface.clone()),
-                    },
-                    label: short_label(&title, 8),
-                    title,
-                    icon,
-                    attention: item.status.eq_ignore_ascii_case("NeedsAttention"),
-                });
-            }
         }
 
         let network = &self.data.network;
@@ -1212,23 +1592,25 @@ impl RingMenu {
             label: net_label,
             icon: None,
             attention: false,
+            slider: None,
         });
 
         let audio = &self.data.audio;
+        let audio_volume = self
+            .audio_pending
+            .map(|(v, _)| v)
+            .unwrap_or(audio.volume)
+            .clamp(0, 100);
         let audio_label = if audio.available {
-            if audio.muted {
-                "MUTE".to_string()
-            } else {
-                format!("{}%", audio.volume)
-            }
+            format!("{audio_volume}%")
         } else {
             "--".to_string()
         };
         let audio_title = if audio.available {
             format!(
-                "Audio: {}{} (click to toggle mute)",
-                audio.volume,
-                if audio.muted { "% muted" } else { "%" }
+                "Volume: {}{} - drag slider, right-click to mute",
+                audio_volume,
+                if audio.muted { "% (muted)" } else { "%" }
             )
         } else {
             "Audio: no sink found".to_string()
@@ -1239,6 +1621,34 @@ impl RingMenu {
             label: audio_label,
             icon: None,
             attention: false,
+            slider: audio.available.then_some(audio_volume as f32 / 100.0),
+        });
+
+        let brightness = &self.data.brightness;
+        let brightness_percent = self
+            .brightness_pending
+            .map(|(v, _)| v)
+            .unwrap_or(brightness.percent)
+            .clamp(0, 100);
+        let bright_label = if brightness.available {
+            format!("{brightness_percent}%")
+        } else {
+            "--".to_string()
+        };
+        let bright_title = if brightness.available {
+            format!("Brightness: {brightness_percent}% - drag slider")
+        } else {
+            "Brightness: no backlight found".to_string()
+        };
+        ring1.push(Ring1Entry {
+            kind: Ring1Kind::Brightness,
+            title: bright_title,
+            label: bright_label,
+            icon: None,
+            attention: false,
+            slider: brightness
+                .available
+                .then_some(brightness_percent as f32 / 100.0),
         });
 
         let battery = &self.data.battery;
@@ -1258,6 +1668,7 @@ impl RingMenu {
             label: bat_label,
             icon: None,
             attention: battery.present && battery.percent <= 15 && !battery.charging,
+            slider: None,
         });
 
         let mut ring2 = Vec::new();
@@ -1954,7 +2365,32 @@ impl Canvas {
         self.draw_text_centered(cx as i32, y, scale, &ch, rgb, 1.0, (r * 1.4) as i32);
     }
 
-    fn draw_system_icon(&mut self, entry: &Ring1Entry, cx: f32, cy: f32, r: f32) {
+    fn draw_slider(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        width: f32,
+        fraction: f32,
+        rgb: [u8; 3],
+        hovered: bool,
+    ) {
+        let frac = fraction.clamp(0.0, 1.0);
+        let h = 4.0_f32;
+        let x = cx - width * 0.5;
+        let y = cy - h * 0.5;
+        self.fill_round_rect(x, y, width, h, h * 0.5, [58, 67, 92], 0.95);
+        let fill_w = width * frac;
+        if fill_w > 0.5 {
+            self.fill_round_rect(x, y, fill_w, h, h * 0.5, rgb, 1.0);
+        }
+        let knob_x = x + fill_w;
+        let kr = if hovered { 5.6 } else { 4.8 };
+        self.fill_circle(knob_x, cy, kr + 1.2, [14, 17, 27], 0.85);
+        self.fill_circle(knob_x, cy, kr, [245, 248, 255], 1.0);
+        self.stroke_circle(knob_x, cy, kr, 1.2, rgb, 0.9);
+    }
+
+    fn draw_system_icon(&mut self, entry: &Ring1Entry, cx: f32, cy: f32, r: f32, hovered: bool) {
         let fg = [230, 240, 252];
         let accent = [158, 230, 250];
         match &entry.kind {
@@ -1994,46 +2430,98 @@ impl Canvas {
                 }
             }
             Ring1Kind::Audio => {
-                let muted = entry.label == "MUTE" || entry.label == "--";
-                let col = if muted { [240, 130, 150] } else { fg };
+                let available = entry.slider.is_some();
+                let muted = entry.title.contains("(muted)");
+                let col = if !available {
+                    [130, 138, 155]
+                } else if muted {
+                    [240, 130, 150]
+                } else {
+                    fg
+                };
+                let ir = r * 0.62;
+                let iy = cy - r * 0.22;
                 // Speaker body.
-                self.fill_round_rect(cx - r * 0.52, cy - r * 0.18, r * 0.28, r * 0.36, 3.0, col, 1.0);
-                for i in 0..(r * 0.42) as i32 {
-                    let t = i as f32 / (r * 0.42).max(1.0);
-                    let half = (r * 0.12) + t * r * 0.30;
-                    let x = (cx - r * 0.26 + i as f32).round() as i32;
-                    let y0 = (cy - half).floor() as i32;
-                    let y1 = (cy + half).ceil() as i32;
+                self.fill_round_rect(cx - ir * 0.52, iy - ir * 0.18, ir * 0.28, ir * 0.36, 2.0, col, 1.0);
+                for i in 0..(ir * 0.42) as i32 {
+                    let t = i as f32 / (ir * 0.42).max(1.0);
+                    let half = (ir * 0.12) + t * ir * 0.30;
+                    let x = (cx - ir * 0.26 + i as f32).round() as i32;
+                    let y0 = (iy - half).floor() as i32;
+                    let y1 = (iy + half).ceil() as i32;
                     for y in y0..=y1 {
                         self.blend(x, y, col, 1.0);
                         self.blend(x + 1, y, col, 0.9);
                     }
                 }
-                if !muted && entry.label != "--" {
-                    for (idx, frac) in [0.36_f32, 0.58].iter().enumerate() {
-                        let _ = idx;
+                if available && !muted {
+                    for frac in [0.34_f32, 0.56] {
                         self.arc(
-                            cx + r * 0.12,
-                            cy,
-                            r * *frac,
+                            cx + ir * 0.12,
+                            iy,
+                            ir * frac,
                             -std::f32::consts::FRAC_PI_3,
                             std::f32::consts::FRAC_PI_3,
-                            2.2,
+                            2.0,
                             accent,
                             0.95,
                         );
                     }
-                } else {
+                } else if muted {
                     self.line(
-                        cx - r * 0.42,
-                        cy - r * 0.42,
-                        cx + r * 0.42,
-                        cy + r * 0.42,
-                        3.0,
+                        cx - ir * 0.42,
+                        iy - ir * 0.42,
+                        cx + ir * 0.42,
+                        iy + ir * 0.42,
+                        2.6,
                         [240, 130, 150],
                         1.0,
                     );
                 }
+                let slider_col = if !available {
+                    [100, 108, 126]
+                } else if muted {
+                    [240, 130, 150]
+                } else {
+                    accent
+                };
+                self.draw_slider(
+                    cx,
+                    cy + r * 0.42,
+                    r * 1.5,
+                    entry.slider.unwrap_or(0.0),
+                    slider_col,
+                    hovered,
+                );
+            }
+            Ring1Kind::Brightness => {
+                let available = entry.slider.is_some();
+                let col = if available { [250, 213, 145] } else { [130, 138, 155] };
+                let ir = r * 0.29;
+                let iy = cy - r * 0.22;
+                self.fill_circle(cx, iy, ir, col, 1.0);
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::TAU / 8.0;
+                    let r0 = ir + 3.0;
+                    let r1 = ir + 4.5 + r * 0.13;
+                    self.line(
+                        cx + a.cos() * r0,
+                        iy + a.sin() * r0,
+                        cx + a.cos() * r1,
+                        iy + a.sin() * r1,
+                        2.0,
+                        col,
+                        0.95,
+                    );
+                }
+                self.draw_slider(
+                    cx,
+                    cy + r * 0.42,
+                    r * 1.5,
+                    entry.slider.unwrap_or(0.0),
+                    if available { col } else { [100, 108, 126] },
+                    hovered,
+                );
             }
             Ring1Kind::Battery => {
                 let percent = entry
@@ -2078,33 +2566,13 @@ impl Canvas {
             }
             Ring1Kind::Tray { .. } => {
                 if let Some(ref icon) = entry.icon {
-                    self.draw_icon(icon, cx, cy, r * 0.78);
+                    self.draw_icon(icon, cx, cy, r * 0.80);
                 } else {
-                    // Empty tray / placeholder inbox glyph.
-                    let col = if entry.kind_is_placeholder() {
-                        [145, 152, 170]
-                    } else {
-                        accent
-                    };
-                    self.stroke_round_rect(cx - r * 0.45, cy - r * 0.35, r * 0.90, r * 0.70, 4.0, 2.4, col, 0.9);
-                    self.line(cx - r * 0.30, cy + r * 0.05, cx - r * 0.12, cy + r * 0.20, 2.2, col, 0.9);
-                    self.line(cx - r * 0.12, cy + r * 0.20, cx + r * 0.12, cy + r * 0.20, 2.2, col, 0.9);
-                    self.line(cx + r * 0.12, cy + r * 0.20, cx + r * 0.30, cy + r * 0.05, 2.2, col, 0.9);
+                    let col = hash_color(&entry.title);
+                    self.draw_glyph_icon(&entry.title, cx, cy, r * 0.74, col);
                 }
             }
         }
-    }
-}
-
-impl Ring1Entry {
-    fn kind_is_placeholder(&self) -> bool {
-        matches!(
-            &self.kind,
-            Ring1Kind::Tray {
-                service: None,
-                ..
-            }
-        )
     }
 }
 
@@ -2220,7 +2688,7 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         if hovered {
             c.stroke_circle(x, y, r + 3.0, 1.8, HOVER_COLOR, 0.4);
         }
-        c.draw_system_icon(entry, x, y, r);
+        c.draw_system_icon(entry, x, y, r, hovered);
         if !entry.label.is_empty() {
             let label_y = (y + r + 5.0) as i32;
             c.draw_text_centered(
@@ -2420,6 +2888,59 @@ pub(crate) fn launch_desktop(entry: &DesktopEntry, socket_name: &str) {
     spawn_shell(&cmd, socket_name);
 }
 
+pub(crate) fn trigger_set_audio(percent: i32, socket_name: &str) {
+    let pct = percent.clamp(0, 100);
+    let frac = pct as f32 / 100.0;
+    spawn_shell(
+        &format!(
+            "if command -v pactl >/dev/null 2>&1; then pactl set-sink-volume @DEFAULT_SINK@ {pct}%; elif command -v wpctl >/dev/null 2>&1; then wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ {frac:.2}; fi"
+        ),
+        socket_name,
+    );
+}
+
+pub(crate) fn trigger_set_brightness(percent: i32, socket_name: &str) {
+    let pct = percent.clamp(1, 100);
+    spawn_shell(
+        &format!(
+            "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -q set {pct}%; else for f in /sys/class/backlight/*/brightness; do [ -e \"$f\" ] || continue; m=$(cat \"${{f%brightness}}max_brightness\" 2>/dev/null) || continue; [ \"$m\" -gt 0 ] || continue; v=$((m * {pct} / 100)); [ \"$v\" -lt 1 ] && v=1; echo \"$v\" > \"$f\" 2>/dev/null && break; done; fi"
+        ),
+        socket_name,
+    );
+}
+
+pub(crate) fn step_audio(socket_name: &str, delta: i32) {
+    let step = delta.abs().max(1);
+    let sign = if delta >= 0 { "+" } else { "-" };
+    let wp_step = if delta >= 0 {
+        format!("{step}%+")
+    } else {
+        format!("{step}%-")
+    };
+    spawn_shell(
+        &format!(
+            "if command -v pactl >/dev/null 2>&1; then pactl set-sink-volume @DEFAULT_SINK@ {sign}{step}%; elif command -v wpctl >/dev/null 2>&1; then wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ {wp_step}; fi"
+        ),
+        socket_name,
+    );
+}
+
+pub(crate) fn step_brightness(socket_name: &str, delta: i32) {
+    let step = delta.abs().max(1);
+    let bc_step = if delta >= 0 {
+        format!("+{step}%")
+    } else {
+        format!("-{step}%")
+    };
+    let op = if delta >= 0 { "+" } else { "-" };
+    spawn_shell(
+        &format!(
+            "if command -v brightnessctl >/dev/null 2>&1; then brightnessctl -q set {bc_step}; else for f in /sys/class/backlight/*/brightness; do [ -e \"$f\" ] || continue; m=$(cat \"${{f%brightness}}max_brightness\" 2>/dev/null) || continue; [ \"$m\" -gt 0 ] || continue; cur=$(cat \"$f\" 2>/dev/null) || continue; d=$(( (m * {step} + 50) / 100 )); [ \"$d\" -lt 1 ] && d=1; v=$(( cur {op} d )); [ \"$v\" -lt 1 ] && v=1; [ \"$v\" -gt \"$m\" ] && v=$m; echo \"$v\" > \"$f\" 2>/dev/null && break; done; fi"
+        ),
+        socket_name,
+    );
+}
+
 pub(crate) fn trigger_audio_toggle(socket_name: &str) {
     spawn_shell(
         "if command -v pactl >/dev/null 2>&1; then pactl set-sink-mute @DEFAULT_SINK@ toggle; elif command -v wpctl >/dev/null 2>&1; then wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle; fi",
@@ -2449,6 +2970,7 @@ mod tests {
             label: label.to_string(),
             icon: None,
             attention: false,
+            slider: None,
         }
     }
 
@@ -2472,6 +2994,7 @@ mod tests {
                 label: "WIFI".to_string(),
                 icon: None,
                 attention: false,
+                slider: None,
             },
             Ring1Entry {
                 kind: Ring1Kind::Audio,
@@ -2479,6 +3002,15 @@ mod tests {
                 label: "50%".to_string(),
                 icon: None,
                 attention: false,
+                slider: None,
+            },
+            Ring1Entry {
+                kind: Ring1Kind::Brightness,
+                title: "Brightness: 60%".to_string(),
+                label: "60%".to_string(),
+                icon: None,
+                attention: false,
+                slider: Some(0.6),
             },
             Ring1Entry {
                 kind: Ring1Kind::Battery,
@@ -2486,6 +3018,7 @@ mod tests {
                 label: "80%".to_string(),
                 icon: None,
                 attention: false,
+                slider: None,
             },
         ];
         let ring2 = vec![Ring2Entry {

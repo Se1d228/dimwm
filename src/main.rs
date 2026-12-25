@@ -488,6 +488,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let bg = state.config.bg_color;
         let elapsed_secs = state.start_time.elapsed().as_secs_f32();
         let is_tty = state.backend.is_tty();
+        let mut presented_frame = false;
 
         if win_size.w > 0 && win_size.h > 0 {
             if state.record_toggle_requested {
@@ -837,6 +838,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 last_render_ring_open = state.ring_menu.open;
                 last_render_ring_serial = if state.ring_menu.open { ring_serial } else { 0 };
                 last_render_region_active = state.region_screenshot_active;
+                presented_frame = true;
             }
 
             if state.screenshot_requested {
@@ -902,35 +904,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        let elapsed = state.start_time.elapsed();
-        for win in &state.windows {
-            if !win.closing {
+        if presented_frame {
+            let elapsed = state.start_time.elapsed();
+            let fullscreen_cover = state
+                .windows
+                .iter()
+                .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
+            // Only advance frame callbacks of surfaces that were actually
+            // presented (and visible). Sending them on skipped iterations or
+            // to hidden windows makes games/apps render ahead of the display
+            // at full CPU/GPU load and causes input lag.
+            for win in &state.windows {
+                if !win.closing
+                    && (win.is_fullscreen || !fullscreen_cover)
+                    && win.is_visible(vp, state.cam_dist, elapsed_secs)
+                {
+                    smithay::desktop::utils::send_frames_surface_tree(
+                        win.surface.wl_surface(),
+                        &state.output,
+                        elapsed,
+                        Some(Duration::ZERO),
+                        |_, _| Some(state.output.clone()),
+                    );
+                }
+            }
+            for layer in &state.layers {
                 smithay::desktop::utils::send_frames_surface_tree(
-                    win.surface.wl_surface(),
+                    layer.surface.wl_surface(),
                     &state.output,
                     elapsed,
                     Some(Duration::ZERO),
                     |_, _| Some(state.output.clone()),
                 );
             }
-        }
-        for layer in &state.layers {
-            smithay::desktop::utils::send_frames_surface_tree(
-                layer.surface.wl_surface(),
-                &state.output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(state.output.clone()),
-            );
-        }
-        for popup in &state.popups {
-            smithay::desktop::utils::send_frames_surface_tree(
-                popup.surface.wl_surface(),
-                &state.output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(state.output.clone()),
-            );
+            for popup in &state.popups {
+                if popup.visible {
+                    smithay::desktop::utils::send_frames_surface_tree(
+                        popup.surface.wl_surface(),
+                        &state.output,
+                        elapsed,
+                        Some(Duration::ZERO),
+                        |_, _| Some(state.output.clone()),
+                    );
+                }
+            }
         }
 
         let target_fps = state.effective_fps();
@@ -939,7 +956,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // libinput/DRM/session are calloop sources, so input still wakes
         // dispatch instantly. On winit events are polled per iteration,
         // so lengthening the timeout there would add input latency.
-        let dispatch_timeout = if loop_idle && state.backend.is_tty() {
+        let dispatch_timeout = if state.backend.is_tty()
+            && (loop_idle || state.backend.waiting_for_vblank())
+        {
+            // VBlank/input events still wake calloop immediately; this only
+            // stops the loop from spinning at config.fps while waiting.
             Duration::from_millis(50)
         } else {
             frame_budget

@@ -33,6 +33,11 @@ pub(crate) enum Action {
     SnapTile,
     ReloadConfig,
     RingMenu,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    BrightnessUp,
+    BrightnessDown,
     Exit,
 }
 
@@ -315,7 +320,8 @@ mouse_bind = Mod + C, none, rotate_z
 #   resize_up, resize_down, resize_left, resize_right,
 #   zoom_in, zoom_out, reset_view,
 #   fullscreen, stretch_screen, snap_tile,
-#   ring_menu, reload_config, exit
+#   ring_menu, volume_up, volume_down, volume_mute,
+#   brightness_up, brightness_down, reload_config, exit
 bind = Mod, Return, exec alacritty
 bind = Mod, Space, exec fuzzel
 bind = Mod, E, exec thunar
@@ -340,6 +346,11 @@ bind = Mod, equal, zoom_in
 bind = Mod, minus, zoom_out
 bind = Mod, 0, reset_view
 bind = Mod + Alt, Space, ring_menu
+bind = None, XF86AudioRaiseVolume, volume_up
+bind = None, XF86AudioLowerVolume, volume_down
+bind = None, XF86AudioMute, volume_mute
+bind = None, XF86MonBrightnessUp, brightness_up
+bind = None, XF86MonBrightnessDown, brightness_down
 bind = Mod + Shift, R, reload_config
 bind = Mod + Shift, E, exit
 "##
@@ -372,6 +383,11 @@ fn default_binds() -> Vec<Keybind> {
         ("Mod", "minus", "zoom_out"),
         ("Mod", "0", "reset_view"),
         ("Mod + Alt", "Space", "ring_menu"),
+        ("None", "XF86AudioRaiseVolume", "volume_up"),
+        ("None", "XF86AudioLowerVolume", "volume_down"),
+        ("None", "XF86AudioMute", "volume_mute"),
+        ("None", "XF86MonBrightnessUp", "brightness_up"),
+        ("None", "XF86MonBrightnessDown", "brightness_down"),
         ("Mod + Shift", "R", "reload_config"),
         ("Mod + Shift", "E", "exit"),
     ];
@@ -552,6 +568,27 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
     });
     if has_bind_lines && !has_ring_bind {
         additions.push("bind = Mod + Alt, Space, ring_menu".to_string());
+    }
+    if has_bind_lines {
+        let has_action = |act: &str| {
+            existing.lines().any(|line| {
+                let l = strip_comment(line).trim().to_ascii_lowercase();
+                (l.starts_with("bind") || l.starts_with("action"))
+                    && l.contains(&act.to_ascii_lowercase())
+            })
+        };
+        let media_binds = [
+            ("volume_up", "bind = None, XF86AudioRaiseVolume, volume_up"),
+            ("volume_down", "bind = None, XF86AudioLowerVolume, volume_down"),
+            ("volume_mute", "bind = None, XF86AudioMute, volume_mute"),
+            ("brightness_up", "bind = None, XF86MonBrightnessUp, brightness_up"),
+            ("brightness_down", "bind = None, XF86MonBrightnessDown, brightness_down"),
+        ];
+        for (action, line) in media_binds {
+            if !has_action(action) {
+                additions.push(line.to_string());
+            }
+        }
     }
     if !root_has_key(existing, "mouse_bind") && !has_table(existing, "mouse_bind") {
         additions.push(
@@ -1230,6 +1267,21 @@ fn parse_action(s: &str) -> Option<Action> {
         "snap_tile" | "snap" | "tile_snap" => Some(Action::SnapTile),
         "reload_config" | "reload" => Some(Action::ReloadConfig),
         "ring_menu" | "ringmenu" | "radial_menu" | "menu" => Some(Action::RingMenu),
+        "volume_up" | "volup" | "volumeup" | "audio_up" | "raise_volume" => {
+            Some(Action::VolumeUp)
+        }
+        "volume_down" | "voldown" | "volumedown" | "audio_down" | "lower_volume" => {
+            Some(Action::VolumeDown)
+        }
+        "volume_mute" | "volmute" | "mute" | "audio_mute" | "toggle_mute" => {
+            Some(Action::VolumeMute)
+        }
+        "brightness_up" | "brightup" | "brightnessup" | "bright_up" => {
+            Some(Action::BrightnessUp)
+        }
+        "brightness_down" | "brightdown" | "brightnessdown" | "bright_down" => {
+            Some(Action::BrightnessDown)
+        }
         "exit" | "quit" => Some(Action::Exit),
         _ => None,
     }
@@ -1400,5 +1452,14 @@ autostart = [
         assert!(default_binds()
             .iter()
             .any(|b| b.action == Action::RingMenu));
+        for act in [
+            Action::VolumeUp,
+            Action::VolumeDown,
+            Action::VolumeMute,
+            Action::BrightnessUp,
+            Action::BrightnessDown,
+        ] {
+            assert!(default_binds().iter().any(|b| b.action == act));
+        }
     }
 }
