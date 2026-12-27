@@ -87,7 +87,7 @@ use crate::{
         self, normalize_sym, Action, Config, Keybind, ModMask, MouseAction, MouseButton,
         OutputConfig,
     },
-    ring::{self, PanelHit, PanelStyle, RingMenu, RingSliderKind},
+    ring::{self, PanelHit, PanelStyle, RadialHit, RadialMenu, RingMenu, RingSliderKind},
     scene::{
         camera_eye, compute_popup_model, compute_view_proj, dir_from_yaw_pitch, raycast_quad,
         Layer3D,
@@ -476,8 +476,10 @@ pub(crate) struct State {
     pub running: bool,
     pub start_time: Instant,
     pub ring_menu: RingMenu,
+    pub radial_menu: RadialMenu,
     pub overview_open: bool,
     ring_slider_drag: Option<RingSliderKind>,
+    radial_slider_drag: Option<usize>,
     pub bind_capture: Option<Action>,
     panel_local: Vec3,
     panel_vel: Vec3,
@@ -687,8 +689,10 @@ impl State {
             running: true,
             start_time: Instant::now(),
             ring_menu: RingMenu::new(audio_server),
+            radial_menu: RadialMenu::new(audio_server),
             overview_open: false,
             ring_slider_drag: None,
+            radial_slider_drag: None,
             bind_capture: None,
             panel_local: Vec3::ZERO,
             panel_vel: Vec3::ZERO,
@@ -1053,6 +1057,10 @@ impl State {
         if self.ring_menu.open {
             self.ring_menu.close();
         }
+        if self.radial_menu.open {
+            self.radial_menu.close();
+        }
+        self.radial_slider_drag = None;
     }
 
     fn switch_display_to(&mut self, idx: usize) {
@@ -1065,7 +1073,12 @@ impl State {
         self.refresh_hz = self.displays[idx].refresh_hz;
         self.backend.set_active_display(idx);
         let sz = self.displays[idx].mode.size;
-        self.cursor_pos = (sz.w as f64 * 0.5, sz.h as f64 * 0.5);
+        // Keep the pointer where it was on screen instead of teleporting
+        // it to the center when switching displays; only clamp to bounds.
+        if sz.w > 0 && sz.h > 0 {
+            self.cursor_pos.0 = self.cursor_pos.0.clamp(0.0, (sz.w - 1) as f64);
+            self.cursor_pos.1 = self.cursor_pos.1.clamp(0.0, (sz.h - 1) as f64);
+        }
         self.last_winit_pos = None;
         let id = self.displays[idx].id.clone();
         self.display_toast = Some((
@@ -1298,6 +1311,12 @@ impl State {
         }
     }
 
+    pub fn panel_overlay_visible(&self) -> bool {
+        self.ring_menu.open
+            && !(matches!(self.config.panel_side, config::PanelSide::Center)
+                && self.ring_menu.mode == ring::PanelMode::Panel)
+    }
+
     pub fn panel_bind_rows_snapshot(&self) -> Vec<ring::BindRowView> {
         self.config
             .binds
@@ -1375,6 +1394,7 @@ impl State {
             config::PanelSide::Bottom => Vec3::new(0.0, -view_h * 0.5 + margin_y + ph_w * 0.5, 0.0),
             config::PanelSide::Left => Vec3::new(-view_w * 0.5 + margin_x + pw_w * 0.5, 0.0, 0.0),
             config::PanelSide::Right => Vec3::new(view_w * 0.5 - margin_x - pw_w * 0.5, 0.0, 0.0),
+            config::PanelSide::Center => Vec3::ZERO,
         };
         if !self.panel_latched {
             self.panel_latched = true;
@@ -1383,6 +1403,7 @@ impl State {
                 config::PanelSide::Bottom => Vec3::new(0.0, -view_h * 0.65, 0.0),
                 config::PanelSide::Left => Vec3::new(-view_w * 0.65, 0.0, 0.0),
                 config::PanelSide::Right => Vec3::new(view_w * 0.65, 0.0, 0.0),
+                config::PanelSide::Center => Vec3::ZERO,
             };
             self.panel_local = target + outside;
             self.panel_vel = Vec3::ZERO;
@@ -1561,6 +1582,8 @@ impl State {
         if open {
             self.ring_menu.close();
             self.ring_slider_drag = None;
+            self.radial_menu.close();
+            self.radial_slider_drag = None;
             self.refresh_overview_layout();
             // Stagger the flight out (and, reversed, back in).
             let mut ord = 0usize;
@@ -1989,6 +2012,10 @@ impl State {
             Action::RegionScreenshot => {
                 self.set_overview(false);
                 self.ring_menu.close();
+                if self.radial_menu.open {
+                    self.radial_menu.close();
+                }
+                self.radial_slider_drag = None;
                 if self.region_screenshot_active {
                     // Pressing the bind again toggles selection off.
                     self.cancel_region_screenshot();
@@ -2070,6 +2097,7 @@ impl State {
                         }
                         if self.config.audio_server != old_config.audio_server {
                             self.ring_menu.set_audio_server(self.config.audio_server);
+                            self.radial_menu.set_audio_server(self.config.audio_server);
                         }
                         self.sync_grab_state();
                     }
@@ -2102,10 +2130,24 @@ impl State {
                     self.cancel_region_screenshot();
                 }
                 self.ring_slider_drag = None;
+                self.radial_slider_drag = None;
                 self.bind_capture = None;
-                self.ring_menu.toggle();
-                if self.ring_menu.open {
-                    self.set_overview(false);
+                if matches!(self.config.panel_side, config::PanelSide::Center) {
+                    if self.ring_menu.open {
+                        self.ring_menu.close();
+                    }
+                    self.radial_menu.toggle();
+                    if self.radial_menu.open {
+                        self.set_overview(false);
+                    }
+                } else {
+                    if self.radial_menu.open {
+                        self.radial_menu.close();
+                    }
+                    self.ring_menu.toggle();
+                    if self.ring_menu.open {
+                        self.set_overview(false);
+                    }
                 }
             }
             Action::Overview => {
@@ -2119,6 +2161,10 @@ impl State {
                     self.cancel_region_screenshot();
                 }
                 self.ring_slider_drag = None;
+                self.radial_slider_drag = None;
+                if self.radial_menu.open {
+                    self.radial_menu.close();
+                }
                 self.bind_capture = None;
                 self.ring_menu.toggle_settings();
             }
@@ -2257,7 +2303,6 @@ impl State {
             if win.closing {
                 continue;
             }
-            let is_focused = i == self.focused_idx;
             let inv_model = win.model_matrix(elapsed).inverse();
             if let Some((t, coords, norm)) = raycast_quad(
                 ray_orig,
@@ -2266,9 +2311,12 @@ impl State {
                 win.tex_logical_size,
                 win.tex_origin,
             ) {
-                let bias = if is_focused { -0.02 } else { 0.0 };
-                if best_hit.map_or(true, |(best_t, _, _, _)| t + bias < best_t) {
-                    best_hit = Some((t + bias, i, coords, norm));
+                // Pick the window actually drawn closest along the ray. The
+                // focused window is already pulled forward by its focus
+                // animation; an extra depth bias here would let clicks pass
+                // through a window visible in front of it.
+                if best_hit.map_or(true, |(best_t, _, _, _)| t < best_t) {
+                    best_hit = Some((t, i, coords, norm));
                 }
             }
         }
@@ -2286,6 +2334,68 @@ impl State {
         }
 
         None
+    }
+
+    /// Place a new window beside existing ones instead of exactly on top of
+    /// them. Spawning every client at the same point left the focused window
+    /// covering all older windows (and collisions only separated them along
+    /// the view axis), so clicks could only ever reach one window.
+    fn spawn_offset(
+        &self,
+        new_half_w: f32,
+        new_half_h: f32,
+        right: Vec3,
+        up: Vec3,
+    ) -> Vec3 {
+        let step_x = (new_half_w * 0.9).max(0.05);
+        let step_y = (new_half_h * 0.9).max(0.05);
+        let anchor = self.target_pos
+            + dir_from_yaw_pitch(self.target_yaw, self.target_pitch) * self.config.spawn_dist;
+
+        let mut candidates: Vec<(i32, i32)> = vec![(0, 0)];
+        for ring in 1..=5 {
+            for &(gx, gy) in &[
+                (1, 0),
+                (0, 1),
+                (-1, 0),
+                (0, -1),
+                (1, 1),
+                (-1, 1),
+                (-1, -1),
+                (1, -1),
+            ] {
+                candidates.push((gx * ring, gy * ring));
+            }
+        }
+
+        for (gx, gy) in candidates {
+            let offset = right * (gx as f32 * step_x) + up * (gy as f32 * step_y);
+            let pos = anchor + offset;
+            let clear = self.windows.iter().all(|w| {
+                if w.closing || !w.surface.alive() {
+                    return true;
+                }
+                let rel = w.pos - pos;
+                let dx = rel.dot(right).abs();
+                let dy = rel.dot(up).abs();
+                let r = w.orientation;
+                let ax = [r * Vec3::X, r * Vec3::Y, r * Vec3::Z];
+                let ex = (w.target_scale.0 * QUAD_HALF_W).max(0.08);
+                let ey = (w.target_scale.1 * QUAD_HALF_H).max(0.06);
+                let ez = 0.09_f32;
+                let ehx = ax[0].dot(right).abs() * ex
+                    + ax[1].dot(right).abs() * ey
+                    + ax[2].dot(right).abs() * ez;
+                let ehy = ax[0].dot(up).abs() * ex
+                    + ax[1].dot(up).abs() * ey
+                    + ax[2].dot(up).abs() * ez;
+                dx >= 0.42 * (new_half_w + ehx) || dy >= 0.42 * (new_half_h + ehy)
+            });
+            if clear {
+                return offset;
+            }
+        }
+        Vec3::ZERO
     }
 
     fn resolve_manipulated_window(&mut self) -> Option<usize> {
@@ -2501,6 +2611,170 @@ impl State {
         self.update_focus();
     }
 
+    fn update_radial_slider_drag(&mut self) {
+        let Some(idx) = self.radial_slider_drag else { return };
+        let win_size = self.backend.size();
+        let cursor = self.cursor_pos;
+        if let Some(frac) = self.radial_menu.slider_fraction_at(idx, cursor, win_size) {
+            self.radial_menu.preview_slider(idx, frac);
+        }
+    }
+
+    fn handle_radial_button(&mut self, code: u32, state: ButtonState) {
+        if state == ButtonState::Pressed {
+            self.swallowed_buttons.insert(code);
+            self.radial_slider_drag = None;
+            let left = code == 0x110;
+            let right = code == 0x111;
+            let middle = code == 0x112;
+            let win_size = self.backend.size();
+            let hit = if left || right || middle {
+                self.radial_menu.hit_test(self.cursor_pos, win_size)
+            } else {
+                None
+            };
+            if right {
+                if let Some(RadialHit::Ring1(idx)) = hit {
+                    if self.radial_menu.tray_service_for(idx).is_some() {
+                        self.radial_menu
+                            .send_tray_click(&RadialHit::Ring1(idx), true, self.cursor_pos);
+                        return;
+                    }
+                    if self.radial_menu.slider_kind(idx) == Some(ring::RingSliderKind::Audio) {
+                        ring::trigger_audio_toggle(&self.socket_name, self.config.audio_server);
+                        self.radial_menu.mark_dirty();
+                        return;
+                    }
+                }
+                if self.radial_menu.app_menu_open {
+                    self.radial_menu.set_app_menu_open(false);
+                } else {
+                    self.radial_menu.close();
+                }
+                return;
+            }
+            if !(left || middle) {
+                return;
+            }
+            let Some(hit) = hit else {
+                if self.radial_menu.app_menu_open {
+                    self.radial_menu.set_app_menu_open(false);
+                } else {
+                    self.radial_menu.close();
+                }
+                return;
+            };
+            match hit {
+                RadialHit::Center => {
+                    if left {
+                        self.radial_menu.toggle_app_menu();
+                    }
+                }
+                RadialHit::Ring1(idx) => {
+                    let kind = {
+                        let Some(view) = self.radial_menu.view.as_ref() else { return };
+                        let Some(entry) = view.ring1.get(idx) else { return };
+                        entry.kind.clone()
+                    };
+                    match kind {
+                        ring::Ring1Kind::Tray { .. } => {
+                            if left || right {
+                                self.radial_menu.send_tray_click(&hit, right, self.cursor_pos);
+                                if left {
+                                    self.radial_menu.close();
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Network => {
+                            if left {
+                                ring::trigger_network_editor(&self.socket_name);
+                                self.radial_menu.close();
+                            }
+                        }
+                        ring::Ring1Kind::Audio | ring::Ring1Kind::Brightness => {
+                            if left
+                                && self
+                                    .radial_menu
+                                    .slider_track_at(idx, self.cursor_pos, win_size)
+                            {
+                                if let Some(frac) = self
+                                    .radial_menu
+                                    .slider_fraction_at(idx, self.cursor_pos, win_size)
+                                {
+                                    self.radial_menu.preview_slider(idx, frac);
+                                    if self.radial_menu.slider_kind(idx).is_some() {
+                                        self.radial_slider_drag = Some(idx);
+                                    }
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Battery => {}
+                    }
+                }
+                RadialHit::Ring2(idx) => {
+                    let window_idx = self
+                        .radial_menu
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.ring2.get(idx))
+                        .map(|e| e.window_idx);
+                    if let Some(win_idx) = window_idx {
+                        if left {
+                            self.focus_window_index(win_idx);
+                            self.radial_menu.close();
+                        } else if middle {
+                            if let Some(win) = self.windows.get_mut(win_idx) {
+                                win.surface.send_close();
+                                win.start_closing();
+                            }
+                            self.update_focus();
+                            self.radial_menu.mark_dirty();
+                        }
+                    }
+                }
+                RadialHit::AppEntry(idx) => {
+                    if left {
+                        let app_index = self
+                            .radial_menu
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.app_entries.get(idx))
+                            .map(|e| e.app_index);
+                        if let Some(app_idx) = app_index {
+                            if let Some(entry) = self.radial_menu.apps.get(app_idx).cloned() {
+                                ring::launch_desktop(&entry, &self.socket_name);
+                            }
+                        }
+                        self.radial_menu.close();
+                    }
+                }
+                RadialHit::AppPrev => {
+                    if left {
+                        self.radial_menu.change_page(-1);
+                    }
+                }
+                RadialHit::AppNext => {
+                    if left {
+                        self.radial_menu.change_page(1);
+                    }
+                }
+                RadialHit::Panel => {
+                    if left && self.radial_menu.app_menu_open {
+                        self.radial_menu.set_app_menu_open(false);
+                    }
+                }
+            }
+        } else {
+            if code == 0x110 {
+                if let Some(idx) = self.radial_slider_drag.take() {
+                    self.radial_menu.commit_slider(idx, &self.socket_name);
+                }
+            }
+            self.swallowed_buttons.remove(&code);
+            self.held_buttons.remove(&code);
+        }
+    }
+
     fn update_ring_slider_drag(&mut self) {
         let Some(kind) = self.ring_slider_drag else { return };
         if let Some(local) = self.panel_local_cursor() {
@@ -2561,7 +2835,8 @@ impl State {
                         self.ring_menu.close();
                     }
                 }
-                PanelHit::Audio | PanelHit::SliderAudio => {
+                PanelHit::Audio => {}
+                PanelHit::SliderAudio => {
                     if left {
                         if let Some(l) = local {
                             let frac = self.ring_menu.slider_fraction(RingSliderKind::Audio, l);
@@ -2570,7 +2845,8 @@ impl State {
                         }
                     }
                 }
-                PanelHit::Brightness | PanelHit::SliderBrightness => {
+                PanelHit::Brightness => {}
+                PanelHit::SliderBrightness => {
                     if left {
                         if let Some(l) = local {
                             let frac = self.ring_menu.slider_fraction(RingSliderKind::Brightness, l);
@@ -2645,6 +2921,10 @@ impl State {
                 PanelHit::SetSide(side) => {
                     if left {
                         self.config.panel_side = side;
+                        if !matches!(side, config::PanelSide::Center) && self.radial_menu.open {
+                            self.radial_menu.close();
+                            self.radial_slider_drag = None;
+                        }
                         let _ = config::save_panel_settings(&self.config);
                         self.ring_menu.mark_dirty();
                     }
@@ -2882,6 +3162,16 @@ impl State {
         self.update_ring_slider_drag();
         return;
     }
+    if self.radial_menu.open {
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 =
+                (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 =
+                (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_radial_slider_drag();
+        return;
+    }
     if size.w > 0 && size.h > 0 {
         self.cursor_pos.0 =
             (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
@@ -2916,6 +3206,15 @@ InputEvent::PointerMotionAbsolute { event } => {
             self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
         }
         self.update_ring_slider_drag();
+        return;
+    }
+    if self.radial_menu.open {
+        let size = self.backend.size();
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_radial_slider_drag();
         return;
     }
     self.cursor_pos = pos;
@@ -2960,6 +3259,11 @@ InputEvent::PointerMotionAbsolute { event } => {
 
         if self.ring_menu.open {
             self.handle_ring_button(code, state);
+            return;
+        }
+
+        if self.radial_menu.open {
+            self.handle_radial_button(code, state);
             return;
         }
 
@@ -3124,6 +3428,20 @@ InputEvent::PointerMotionAbsolute { event } => {
                     };
                     if scroll_steps.abs() > 1e-4 {
                         self.ring_menu.scroll(if scroll_steps > 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
+                if self.radial_menu.open {
+                    let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
+                        (v120 as f32) / 120.0
+                    } else if let Some(v) = event.amount(Axis::Vertical) {
+                        (v as f32) / 15.0
+                    } else {
+                        0.0
+                    };
+                    if scroll_steps.abs() > 1e-4 {
+                        self.radial_menu
+                            .scroll_apps(if scroll_steps > 0.0 { 1 } else { -1 });
                     }
                     return;
                 }
@@ -3380,6 +3698,44 @@ InputEvent::PointerMotionAbsolute { event } => {
                                 return FilterResult::Intercept(());
                             }
 
+                            if state.radial_menu.open {
+                                if key_state == KeyState::Pressed {
+                                    let raw = sym.raw();
+                                    if let Some(bind) = state
+                                        .config
+                                        .binds
+                                        .iter()
+                                        .find(|b| {
+                                            matches!(
+                                                b.action,
+                                                Action::RingMenu
+                                                    | Action::SettingsMenu
+                                                    | Action::DisplayNext
+                                                    | Action::DisplayPrev
+                                                    | Action::VolumeUp
+                                                    | Action::VolumeDown
+                                                    | Action::VolumeMute
+                                                    | Action::BrightnessUp
+                                                    | Action::BrightnessDown
+                                            ) && b.mods == cur_mods
+                                                && b.keysym == sym
+                                        })
+                                    {
+                                        triggered_action = Some(bind.action.clone());
+                                        return FilterResult::Intercept(());
+                                    }
+                                    if sym == Keysym::Escape {
+                                        state.radial_slider_drag = None;
+                                        state.radial_menu.close();
+                                    } else if raw == 0xff56 {
+                                        state.radial_menu.change_page(1);
+                                    } else if raw == 0xff55 {
+                                        state.radial_menu.change_page(-1);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
+
                             if key_state == KeyState::Pressed {
                                 let raw = sym.raw();
                                 if state.region_screenshot_active {
@@ -3540,7 +3896,7 @@ impl XdgShellHandler for State {
         self.phase_counter += 1.37;
         let spawn_dir = dir_from_yaw_pitch(self.target_yaw, self.target_pitch);
         let spawn_pos = self.target_pos + spawn_dir * self.config.spawn_dist;
-        let win = Window3D::new(
+        let mut win = Window3D::new(
             surface,
             spawn_pos,
             self.target_yaw,
@@ -3549,6 +3905,18 @@ impl XdgShellHandler for State {
             h,
             self.phase_counter,
         );
+        let right = {
+            let r = spawn_dir.cross(Vec3::Y);
+            if r.length_squared() > 1e-6 {
+                r.normalize()
+            } else {
+                Vec3::X
+            }
+        };
+        let up = right.cross(spawn_dir).normalize_or_zero();
+        let new_half_w = (win.target_scale.0 * QUAD_HALF_W).max(0.08);
+        let new_half_h = (win.target_scale.1 * QUAD_HALF_H).max(0.06);
+        win.pos += self.spawn_offset(new_half_w, new_half_h, right, up);
         self.windows.push(win);
         self.focused_idx = self.windows.len() - 1;
         self.update_focus();

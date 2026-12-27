@@ -408,6 +408,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_render_bg: [f32; 3] = [f32::NAN; 3];
     let mut last_render_ring_open = false;
     let mut last_render_ring_serial = 0_u64;
+    let mut last_render_radial_open = false;
+    let mut last_render_radial_serial = 0_u64;
     let mut last_render_region_active = false;
 
     // Camera-motion tracking for the background shader API (u_cam_vel /
@@ -649,6 +651,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             awaiting_bind.as_deref(),
         );
 
+        let radial_serial = state.radial_menu.sync(
+            &state.windows,
+            state.focused_idx,
+            state.cursor_pos,
+            state.backend.size(),
+        );
+        let panel_visible = state.panel_overlay_visible();
+
         let mut loop_idle = false;
         let win_size = state.backend.size();
         let vp = state.view_proj();
@@ -765,8 +775,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     != last_render_counts
                 || hud_state != last_render_hud
                 || bg != last_render_bg
-                || state.ring_menu.open != last_render_ring_open
-                || (state.ring_menu.open && ring_serial != last_render_ring_serial)
+                || panel_visible != last_render_ring_open
+                || (panel_visible && ring_serial != last_render_ring_serial)
+                || state.radial_menu.open != last_render_radial_open
+                || (state.radial_menu.open && radial_serial != last_render_radial_serial)
                 || state.region_screenshot_active != last_render_region_active;
             if !scene_changed {
                 'scene_scan: {
@@ -838,7 +850,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || state.screenshot_requested
                 || state.region_screenshot_active
                 || state.dnd_icon.is_some()
-                || state.ring_menu.open;
+                || state.ring_menu.open
+                || state.radial_menu.open;
             let content_changed = scene_changed || time_dependent;
             // On TTY an output that was waiting for vblank when the scene
             // changed still owes us a frame after its vblank arrives. Track
@@ -871,7 +884,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let mut offscreen_rendered = false;
-            let panel_model = if state.ring_menu.open {
+            let panel_model = if panel_visible {
                 state.ring_menu.view.as_ref().map(|v| state.panel_model(v))
             } else {
                 None
@@ -937,8 +950,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         {
                             let cursor_pos = state.cursor_pos;
-                            let ring_view = if state.ring_menu.open {
+                            let ring_view = if panel_visible {
                                 state.ring_menu.view.as_ref()
+                            } else {
+                                None
+                            };
+                            let radial_view = if state.radial_menu.open {
+                                state.radial_menu.view.as_ref()
                             } else {
                                 None
                             };
@@ -974,6 +992,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         view,
                                         vp,
                                         model,
+                                        win_size,
+                                        false,
+                                        cursor_pos,
+                                    );
+                                }
+                                if let Some(view) = radial_view {
+                                    pipeline.render_ring_menu(
+                                        gl,
+                                        radial_serial,
+                                        view,
                                         win_size,
                                         false,
                                         cursor_pos,
@@ -1068,7 +1096,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             true,
                             is_active
                                 && !state.region_screenshot_active
-                                && !state.ring_menu.open,
+                                && !panel_visible
+                                && !state.radial_menu.open,
                             disp_size,
                         )?;
                         if is_active {
@@ -1118,8 +1147,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 if is_active {
                                     let cursor_pos = state.cursor_pos;
-                                    let ring_view = if state.ring_menu.open {
+                                    let ring_view = if panel_visible {
                                         state.ring_menu.view.as_ref()
+                                    } else {
+                                        None
+                                    };
+                                    let radial_view = if state.radial_menu.open {
+                                        state.radial_menu.view.as_ref()
                                     } else {
                                         None
                                     };
@@ -1160,6 +1194,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 cursor_pos,
                                             );
                                         }
+                                        if let Some(view) = radial_view {
+                                            pipeline.render_ring_menu(
+                                                gl,
+                                                radial_serial,
+                                                view,
+                                                disp_size,
+                                                true,
+                                                cursor_pos,
+                                            );
+                                        }
                                         if let Some((rect, dragging, cursor)) = region_overlay {
                                             pipeline.render_region_overlay(
                                                 gl, rect, dragging, cursor, disp_size, true,
@@ -1193,8 +1237,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 last_render_hud.clone_from(&hud_state);
                 last_render_bg = bg;
-                last_render_ring_open = state.ring_menu.open;
-                last_render_ring_serial = if state.ring_menu.open { ring_serial } else { 0 };
+                last_render_ring_open = panel_visible;
+                last_render_ring_serial = if panel_visible { ring_serial } else { 0 };
+                last_render_radial_open = state.radial_menu.open;
+                last_render_radial_serial = if state.radial_menu.open { radial_serial } else { 0 };
                 last_render_region_active = state.region_screenshot_active;
                 presented_frame = true;
             }

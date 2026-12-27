@@ -8,6 +8,7 @@ pub(crate) enum PanelSide {
     Right,
     Bottom,
     Left,
+    Center,
 }
 
 impl PanelSide {
@@ -17,6 +18,7 @@ impl PanelSide {
             PanelSide::Right => "right",
             PanelSide::Bottom => "bottom",
             PanelSide::Left => "left",
+            PanelSide::Center => "center",
         }
     }
     pub fn parse(s: &str) -> Self {
@@ -24,6 +26,7 @@ impl PanelSide {
             "right" => PanelSide::Right,
             "bottom" => PanelSide::Bottom,
             "left" => PanelSide::Left,
+            "center" | "centre" | "radial" | "ring" => PanelSide::Center,
             _ => PanelSide::Top,
         }
     }
@@ -464,7 +467,7 @@ record_fps = 0
 record_audio = true
 
 # Floating 3D panel (replaces the old radial menu).
-# panel_side: top | right | bottom | left
+# panel_side: top | right | bottom | left | center (radial ring menu)
 # panel_width_mode: fixed | fit_content | whole_screen (whole_screen spans the output edge)
 # panel_width: panel width (thickness on left/right sides) in pixels (300..2500)
 # panel_elements: order/visibility of panel elements:
@@ -2254,6 +2257,10 @@ autostart = [
         let empty = parse_config("panel_elements = []\n", std::path::Path::new("/tmp"));
         assert!(empty.panel_elements.is_empty());
         assert_eq!(
+            parse_config("panel_side = \"center\"\n", std::path::Path::new("/tmp")).panel_side,
+            PanelSide::Center
+        );
+        assert_eq!(
             parse_config("audioserver = \"pulseaudio\"\n", std::path::Path::new("/tmp")).audio_server,
             AudioServer::PulseAudio
         );
@@ -2275,6 +2282,19 @@ autostart = [
         );
         assert_eq!(out_cfg.outputs.get("DP-1").map(|o| o.color_depth), None);
         assert_eq!(OutputConfig::default().color_depth, 8);
+    }
+
+    #[test]
+    fn parses_mouse_binds() {
+        let cfg = parse_config(
+            "mouse_bind = Mod, none, camera_look\nmouse_bind = Mod + Z, none, rotate_y\nmouse_bind = Mod, lmb, move_freehand\n",
+            std::path::Path::new("/tmp"),
+        );
+        assert_eq!(cfg.mouse_binds.len(), 3);
+        assert_eq!(cfg.mouse_binds[0].action, MouseAction::CameraLook);
+        assert_eq!(cfg.mouse_binds[1].action, MouseAction::RotateY);
+        assert_eq!(cfg.mouse_binds[2].action, MouseAction::MoveFreehand);
+        assert!(cfg.mouse_binds[0].mods.logo);
     }
 
     #[test]

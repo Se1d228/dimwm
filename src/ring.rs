@@ -2217,7 +2217,7 @@ fn hover_text_for_view(view: &PanelView, hit: &PanelHit) -> String {
 fn settings_auto_width(bind_rows: &[BindRowView], display_rows: &[DisplayRowView], screen_w: i32) -> i32 {
     let pad = 14.0_f32;
     let gap = 8.0_f32;
-    let mut need = 360.0_f32;
+    let mut need = 380.0_f32;
     // Three tabs must fit their labels plus padding.
     let tabs_need: f32 = ["LOOK", "DISPLAYS", "BINDS"]
         .iter()
@@ -2240,8 +2240,8 @@ fn settings_auto_width(bind_rows: &[BindRowView], display_rows: &[DisplayRowView
         need = need.max(id_w.max(mode_w).max(depth_w));
     }
     (need.ceil() as i32)
-        .clamp(360, 700)
-        .min(screen_w.max(360))
+        .clamp(380, 720)
+        .min(screen_w.max(380))
 }
 
 fn build_panel_mode(
@@ -2695,7 +2695,6 @@ fn build_panel_mode(
                 if p.slider.is_some() {
                     view.audio_track = slider_rect;
                     view.slider_audio = p.slider;
-                    view.hits.push((slider_rect, PanelHit::SliderAudio));
                 }
             }
             PanelElementKind::Brightness => {
@@ -2718,7 +2717,6 @@ fn build_panel_mode(
                 if p.slider.is_some() {
                     view.brightness_track = slider_rect;
                     view.slider_brightness = p.slider;
-                    view.hits.push((slider_rect, PanelHit::SliderBrightness));
                 }
             }
             PanelElementKind::Battery => hit = Some(PanelHit::Battery),
@@ -2727,6 +2725,19 @@ fn build_panel_mode(
         }
         if let Some(ref h) = hit {
             view.hits.push((rect, h.clone()));
+        }
+        // Slider tracks are checked before the tile body (hits are iterated
+        // in reverse), so clicking the rest of an audio/brightness tile does
+        // not accidentally jump the volume/brightness to an arbitrary value.
+        match p.kind {
+            PanelElementKind::Audio if p.slider.is_some() => {
+                view.hits.push((slider_rect, PanelHit::SliderAudio));
+            }
+            PanelElementKind::Brightness if p.slider.is_some() => {
+                view.hits
+                    .push((slider_rect, PanelHit::SliderBrightness));
+            }
+            _ => {}
         }
         if p.kind == PanelElementKind::Apps && !view.running_apps.is_empty() {
             let inner_cols = ((rect.w as i32 - 8) / 46).max(1) as usize;
@@ -2919,41 +2930,50 @@ fn build_settings_mode(
         let label_w = (inner_w * 0.28).max(72.0);
         let ctrl_x = pad + label_w + 6.0;
         let ctrl_w = (pad + inner_w - ctrl_x).max(60.0);
-        // Side row
+        // Side / mode row: full names, wrapping into rows if needed.
         push_control(
             view,
-            Rect { x: pad, y, w: label_w, h: row_h },
+            Rect { x: pad, y, w: inner_w, h: 22.0 },
             "SIDE",
             None,
             false,
             None,
             None,
         );
-        let sides = [PanelSide::Top, PanelSide::Right, PanelSide::Bottom, PanelSide::Left];
-        let sw = (ctrl_w - gap * 3.0) / 4.0;
-        for (i, side) in sides.iter().enumerate() {
+        y += 24.0;
+        let sides = [
+            (PanelSide::Top, "TOP"),
+            (PanelSide::Right, "RIGHT"),
+            (PanelSide::Bottom, "BOTTOM"),
+            (PanelSide::Left, "LEFT"),
+            (PanelSide::Center, "CENTER"),
+        ];
+        let side_gap = 4.0_f32;
+        let btn_min = 64.0_f32;
+        let per_row = (((inner_w + side_gap) / (btn_min + side_gap)).floor() as usize)
+            .clamp(1, sides.len());
+        let sw = ((inner_w - side_gap * (per_row - 1) as f32) / per_row as f32).max(40.0);
+        for (i, (side, label)) in sides.iter().enumerate() {
+            let row = i / per_row;
+            let col = i % per_row;
             let r = Rect {
-                x: ctrl_x + i as f32 * (sw + gap),
-                y,
+                x: pad + col as f32 * (sw + side_gap),
+                y: y + row as f32 * (row_h + side_gap),
                 w: sw,
                 h: row_h,
             };
             push_control(
                 view,
                 r,
-                match side {
-                    PanelSide::Top => "T",
-                    PanelSide::Right => "R",
-                    PanelSide::Bottom => "B",
-                    PanelSide::Left => "L",
-                },
+                label,
                 None,
                 style.side == *side,
                 None,
                 Some(PanelHit::SetSide(*side)),
             );
         }
-        y += row_h + gap;
+        let side_rows = sides.len().div_ceil(per_row) as f32;
+        y += side_rows * row_h + (side_rows - 1.0) * side_gap + gap;
         // Width/height mode row (vertical panels use it for their length)
         let vertical_panel = matches!(style.side, PanelSide::Left | PanelSide::Right);
         push_control(
@@ -4241,4 +4261,1627 @@ pub(crate) fn trigger_network_editor(socket_name: &str) {
         "if command -v nm-connection-editor >/dev/null 2>&1; then nm-connection-editor; elif command -v nmtui >/dev/null 2>&1 && command -v alacritty >/dev/null 2>&1; then alacritty -e nmtui; fi",
         socket_name,
     );
+}
+
+
+// ---------------------------------------------------------------------------
+// Radial menu (Center panel mode)
+// ---------------------------------------------------------------------------
+
+pub(crate) const RADIAL_CANVAS: i32 = 1200;
+const RADIAL_APPS_PER_PAGE: usize = 16;
+const RADIAL_APP_PANEL_W: f32 = 760.0;
+const RADIAL_APP_PANEL_H: f32 = 620.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ring1Kind {
+    Tray { service: Option<String>, path: Option<String>, interface: Option<String> },
+    Network,
+    Audio,
+    Brightness,
+    Battery,
+}
+
+pub(crate) struct Ring1Entry {
+    pub kind: Ring1Kind,
+    pub title: String,
+    pub label: String,
+    pub icon: Option<Arc<RgbaIcon>>,
+    pub attention: bool,
+    /// 0.0..=1.0 for slider-backed items (audio/brightness).
+    pub slider: Option<f32>,
+}
+
+pub(crate) struct Ring2Entry {
+    pub window_idx: usize,
+    pub title: String,
+    pub app_id: String,
+    pub icon: Option<Arc<RgbaIcon>>,
+    pub focused: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RadialHit {
+    Center,
+    Ring1(usize),
+    Ring2(usize),
+    AppEntry(usize),
+    AppPrev,
+    AppNext,
+    Panel,
+}
+
+pub(crate) struct RadialLayout {
+    pub used: i32,
+    pub cx: f32,
+    pub cy: f32,
+    pub center_r: f32,
+    pub ring1_r: f32,
+    pub ring1_item_r: f32,
+    pub ring2_r: f32,
+    pub ring2_item_r: f32,
+    pub ring1_pos: Vec<(f32, f32)>,
+    pub ring2_pos: Vec<(f32, f32)>,
+    pub panel: Rect,
+    pub prev_rect: Rect,
+    pub next_rect: Rect,
+    pub app_cells: Vec<Rect>,
+}
+
+/// Per-frame animation snapshot consumed by the rasterizer. All easings are
+/// in "appear" space: 0 = hidden/at-center, 1 = settled final state, values
+/// slightly above 1 mean the characteristic overshoot of a bounce.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RadialAnim {
+    /// Scrim fade-in (0..1, no overshoot).
+    pub fade: f32,
+    /// Center disc pop.
+    pub center_e: f32,
+    /// Hover spring value for the center disc.
+    pub center_hover: f32,
+    /// Staggered fly-out-from-center easings, one per ring item.
+    pub open1: Vec<f32>,
+    pub open2: Vec<f32>,
+    /// Hover springs (underdamped: overshoot = bounce), one per ring item.
+    pub hover1: Vec<f32>,
+    pub hover2: Vec<f32>,
+    /// App-panel cell entrances, one per visible entry.
+    pub panel_e: Vec<f32>,
+    /// 0..1 pulse phase for attention (needs-attention) tray items.
+    pub pulse: f32,
+}
+
+pub(crate) struct RadialView {
+    pub layout: RadialLayout,
+    pub anim: RadialAnim,
+    pub clock: String,
+    pub date: String,
+    pub ring1: Vec<Ring1Entry>,
+    pub ring2: Vec<Ring2Entry>,
+    pub app_menu_open: bool,
+    pub app_page: usize,
+    pub app_pages: usize,
+    pub app_entries: Vec<AppEntryView>,
+    pub hovered: Option<RadialHit>,
+    pub hover_text: String,
+}
+
+pub(crate) struct RadialMenu {
+    pub open: bool,
+    pub app_menu_open: bool,
+    pub app_page: usize,
+    pub hovered: Option<RadialHit>,
+    pub serial: u64,
+    pub view: Option<RadialView>,
+    pub apps: Vec<DesktopEntry>,
+    icons: IconCache,
+    data: SystemData,
+    data_version: u64,
+    monitor: RingMonitor,
+    last_minute: i64,
+    last_window_sig: Vec<(String, Option<String>, bool)>,
+    last_cursor: (f64, f64),
+    last_win_size: (i32, i32),
+    audio_server: AudioServer,
+    audio_pending: Option<(i32, Instant)>,
+    brightness_pending: Option<(i32, Instant)>,
+    dirty: bool,
+    opened_at: Option<Instant>,
+    panel_at: Option<Instant>,
+    /// Hover springs keyed by (kind, index): kind 0 = ring1, 1 = ring2,
+    /// 2 = center. Value = (spring position, spring velocity).
+    springs: HashMap<(u8, usize), (f32, f32)>,
+    last_sync: Option<Instant>,
+    anim_dt: f32,
+}
+
+impl RadialMenu {
+    pub fn new(audio_server: AudioServer) -> Self {
+        let monitor = RingMonitor::start(audio_server);
+        let data = monitor.snapshot();
+        let version = monitor.version();
+        let apps = load_desktop_entries();
+        Self {
+            open: false,
+            app_menu_open: false,
+            app_page: 0,
+            hovered: None,
+            serial: 1,
+            view: None,
+            apps,
+            icons: IconCache::default(),
+            data,
+            data_version: version,
+            monitor,
+            last_minute: i64::MIN,
+            last_window_sig: Vec::new(),
+            last_cursor: (f64::NAN, f64::NAN),
+            last_win_size: (0, 0),
+            audio_server,
+            audio_pending: None,
+            brightness_pending: None,
+            dirty: true,
+            opened_at: None,
+            panel_at: None,
+            springs: HashMap::new(),
+            last_sync: None,
+            anim_dt: 0.0,
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.app_menu_open = false;
+        self.app_page = 0;
+        self.audio_pending = None;
+        self.brightness_pending = None;
+        self.dirty = true;
+        if self.open {
+            self.last_minute = i64::MIN;
+            self.last_cursor = (f64::NAN, f64::NAN);
+            self.last_window_sig.clear();
+            self.data_version = self.monitor.version().wrapping_sub(1);
+            self.monitor.set_active(true);
+            self.opened_at = Some(Instant::now());
+            self.panel_at = None;
+            self.springs.clear();
+            self.last_sync = None;
+            self.dirty = true;
+        } else {
+            self.monitor.set_active(false);
+            self.opened_at = None;
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.app_menu_open = false;
+        self.audio_pending = None;
+        self.brightness_pending = None;
+        self.monitor.set_active(false);
+        self.opened_at = None;
+        self.dirty = true;
+    }
+
+    pub fn toggle_app_menu(&mut self) {
+        self.app_menu_open = !self.app_menu_open;
+        self.app_page = 0;
+        if self.app_menu_open {
+            self.panel_at = Some(Instant::now());
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_app_menu_open(&mut self, open: bool) {
+        if self.app_menu_open != open {
+            self.app_menu_open = open;
+            self.app_page = 0;
+            if open {
+                self.panel_at = Some(Instant::now());
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_audio_server(&mut self, server: AudioServer) {
+        self.audio_server = server;
+        self.monitor.set_audio_server(server);
+        self.data_version = self.monitor.version().wrapping_sub(1);
+        self.dirty = true;
+    }
+
+    pub fn change_page(&mut self, delta: i32) {
+        if !self.app_menu_open {
+            return;
+        }
+        let pages = self.app_page_count();
+        let next = (self.app_page as i32 + delta).rem_euclid(pages as i32) as usize;
+        if next != self.app_page {
+            self.app_page = next;
+            self.panel_at = Some(Instant::now());
+            self.dirty = true;
+        }
+    }
+
+    fn app_page_count(&self) -> usize {
+        self.apps.len().div_ceil(RADIAL_APPS_PER_PAGE).max(1)
+    }
+
+    pub fn scroll_apps(&mut self, delta: i32) {
+        if self.app_menu_open {
+            self.change_page(if delta > 0 { 1 } else { -1 });
+        }
+    }
+
+    pub fn slider_kind(&self, idx: usize) -> Option<RingSliderKind> {
+        let view = self.view.as_ref()?;
+        match &view.ring1.get(idx)?.kind {
+            Ring1Kind::Audio => Some(RingSliderKind::Audio),
+            Ring1Kind::Brightness => Some(RingSliderKind::Brightness),
+            _ => None,
+        }
+    }
+
+    pub fn slider_fraction_at(
+        &self,
+        idx: usize,
+        cursor: (f64, f64),
+        win_size: Size<i32, Physical>,
+    ) -> Option<f32> {
+        let view = self.view.as_ref()?;
+        let entry = view.ring1.get(idx)?;
+        entry.slider?;
+        let &(px, _) = view.layout.ring1_pos.get(idx)?;
+        let local = radial_local_coords(cursor, win_size.w, win_size.h, view.layout.used);
+        let half_w = view.layout.ring1_item_r * 0.75;
+        if half_w <= 0.0 {
+            return None;
+        }
+        Some(((local.0 - px) / (half_w * 2.0) + 0.5).clamp(0.0, 1.0))
+    }
+
+    /// True when the cursor is actually on the small slider track under a
+    /// radial item (not merely somewhere on the icon disc), so clicking an
+    /// audio/brightness icon doesn't jump the value to a random amount.
+    pub fn slider_track_at(
+        &self,
+        idx: usize,
+        cursor: (f64, f64),
+        win_size: Size<i32, Physical>,
+    ) -> bool {
+        let Some(view) = self.view.as_ref() else { return false };
+        let Some(entry) = view.ring1.get(idx) else { return false };
+        if entry.slider.is_none() {
+            return false;
+        }
+        let Some(&(px, py)) = view.layout.ring1_pos.get(idx) else { return false };
+        let local = radial_local_coords(cursor, win_size.w, win_size.h, view.layout.used);
+        let r = view.layout.ring1_item_r;
+        let slider_cy = py + r * 0.42;
+        (local.0 - px).abs() <= r * 0.8 && (local.1 - slider_cy).abs() <= 11.0
+    }
+
+    pub fn preview_slider(&mut self, idx: usize, fraction: f32) -> bool {
+        let Some(kind) = self.slider_kind(idx) else {
+            return false;
+        };
+        let now = Instant::now();
+        match kind {
+            RingSliderKind::Audio => {
+                let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as i32;
+                let prev = self
+                    .audio_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.audio.volume);
+                self.audio_pending = Some((pct, now));
+                if pct != prev {
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            RingSliderKind::Brightness => {
+                let pct = ((fraction.clamp(0.0, 1.0) * 100.0).round() as i32).clamp(1, 100);
+                let prev = self
+                    .brightness_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.brightness.percent);
+                self.brightness_pending = Some((pct, now));
+                if pct != prev {
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn commit_slider(&mut self, idx: usize, socket_name: &str) {
+        let Some(kind) = self.slider_kind(idx) else {
+            return;
+        };
+        let now = Instant::now();
+        match kind {
+            RingSliderKind::Audio => {
+                let pct = self
+                    .audio_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.audio.volume)
+                    .clamp(0, 100);
+                self.audio_pending = Some((pct, now));
+                trigger_set_audio(pct, socket_name, self.audio_server);
+            }
+            RingSliderKind::Brightness => {
+                let pct = self
+                    .brightness_pending
+                    .map(|(v, _)| v)
+                    .unwrap_or(self.data.brightness.percent)
+                    .clamp(1, 100);
+                self.brightness_pending = Some((pct, now));
+                trigger_set_brightness(pct, socket_name);
+            }
+        }
+    }
+
+    pub fn send_tray_click(&self, hit: &RadialHit, right: bool, cursor: (f64, f64)) {
+        let Some(view) = self.view.as_ref() else { return };
+        let RadialHit::Ring1(idx) = hit else { return };
+        let Some(entry) = view.ring1.get(*idx) else { return };
+        if let Ring1Kind::Tray {
+            service: Some(service),
+            path: Some(path),
+            interface,
+        } = &entry.kind
+        {
+            self.monitor.send_tray(
+                service,
+                path,
+                interface.as_deref().unwrap_or("org.kde.StatusNotifierItem"),
+                right,
+                cursor.0 as i32,
+                cursor.1 as i32,
+            );
+        }
+    }
+
+    pub fn tray_service_for(&self, idx: usize) -> Option<(String, String, String)> {
+        let view = self.view.as_ref()?;
+        let entry = view.ring1.get(idx)?;
+        match &entry.kind {
+            Ring1Kind::Tray {
+                service: Some(service),
+                path: Some(path),
+                interface,
+            } => Some((
+                service.clone(),
+                path.clone(),
+                interface
+                    .clone()
+                    .unwrap_or_else(|| "org.kde.StatusNotifierItem".to_string()),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Syncs system/window state and re-rasterizes the cached view when
+    /// anything visible changed. Returns the current render serial.
+    pub fn sync(
+        &mut self,
+        windows: &[Window3D],
+        focused_idx: usize,
+        cursor: (f64, f64),
+        win_size: Size<i32, Physical>,
+    ) -> u64 {
+        if !self.open {
+            return 0;
+        }
+        let now = Instant::now();
+        self.anim_dt = self
+            .last_sync
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
+        self.last_sync = Some(now);
+        let version = self.monitor.version();
+        if version != self.data_version {
+            self.data_version = version;
+            self.data = self.monitor.snapshot();
+            if let Some((pending, _)) = self.audio_pending {
+                if (self.data.audio.volume - pending).abs() <= 2 {
+                    self.audio_pending = None;
+                }
+            }
+            if let Some((pending, _)) = self.brightness_pending {
+                if (self.data.brightness.percent - pending).abs() <= 2 {
+                    self.brightness_pending = None;
+                }
+            }
+            self.dirty = true;
+        }
+        let now = Instant::now();
+        if let Some((_, at)) = self.audio_pending {
+            if now.duration_since(at) > Duration::from_millis(1800) {
+                self.audio_pending = None;
+                self.dirty = true;
+            }
+        }
+        if let Some((_, at)) = self.brightness_pending {
+            if now.duration_since(at) > Duration::from_millis(1800) {
+                self.brightness_pending = None;
+                self.dirty = true;
+            }
+        }
+        let minute = local_minute_id();
+        if minute != self.last_minute {
+            self.last_minute = minute;
+            self.dirty = true;
+        }
+        let mut win_sig = Vec::new();
+        for (idx, win) in windows.iter().enumerate() {
+            if win.closing || !win.surface.alive() {
+                continue;
+            }
+            let (title, app_id) = window_identity(win.surface.wl_surface());
+            win_sig.push((title, app_id, idx == focused_idx));
+        }
+        if win_sig != self.last_window_sig {
+            self.last_window_sig = win_sig;
+            self.dirty = true;
+        }
+        let size_key = (win_size.w, win_size.h);
+        if cursor != self.last_cursor || size_key != self.last_win_size {
+            self.last_cursor = cursor;
+            self.last_win_size = size_key;
+            self.dirty = true;
+        }
+        // Keep re-rasterizing while any bounce is still in flight: the
+        // open stagger, hover springs, panel entrances, and the attention
+        // pulse all animate for a few hundred ms after their trigger.
+        if !self.dirty {
+            let open_animating = self
+                .opened_at
+                .map_or(false, |t| t.elapsed().as_secs_f32() < 1.15);
+            let panel_animating = self.app_menu_open
+                && self
+                    .panel_at
+                    .map_or(false, |t| t.elapsed().as_secs_f32() < 0.75);
+            let spring_animating = self.springs.values().any(|&(x, v)| {
+                (x.abs() > 0.002 && x.abs() < 0.998) || v.abs() > 0.02 || x < -0.002 || x > 1.002
+            });
+            let attention = self
+                .view
+                .as_ref()
+                .map_or(false, |v| v.ring1.iter().any(|e| e.attention));
+            if open_animating || panel_animating || spring_animating || attention {
+                self.dirty = true;
+            }
+        }
+        if self.dirty {
+            self.rebuild(windows, focused_idx, cursor, win_size);
+            self.dirty = false;
+            self.serial = self.serial.wrapping_add(1).max(1);
+        }
+        self.serial
+    }
+
+    fn rebuild(
+        &mut self,
+        windows: &[Window3D],
+        focused_idx: usize,
+        cursor: (f64, f64),
+        win_size: Size<i32, Physical>,
+    ) {
+        let (clock, date, _) = local_clock_date();
+
+        let mut ring1 = Vec::new();
+        for item in &self.data.tray {
+            let theme_path_icon = item.icon_theme_path.as_deref().and_then(|dir| {
+                let name = item.icon_name.as_deref()?;
+                let p = if name.ends_with(".png") {
+                    Path::new(dir).join(name)
+                } else {
+                    Path::new(dir).join(format!("{name}.png"))
+                };
+                self.icons.resolve_path(&p.to_string_lossy())
+            });
+            let icon = theme_path_icon
+                .or_else(|| {
+                    item.icon_name
+                        .as_deref()
+                        .and_then(|n| self.icons.resolve_name(n))
+                })
+                .or_else(|| item.pixmap.as_ref().map(|p| Arc::new(p.clone())));
+            let title = if item.title.is_empty() {
+                "Tray item".to_string()
+            } else {
+                item.title.clone()
+            };
+            ring1.push(Ring1Entry {
+                kind: Ring1Kind::Tray {
+                    service: Some(item.service.clone()),
+                    path: Some(item.path.clone()),
+                    interface: Some(item.interface.clone()),
+                },
+                label: short_label(&title, 8),
+                title,
+                icon,
+                attention: item.status.eq_ignore_ascii_case("NeedsAttention"),
+                slider: None,
+            });
+        }
+
+        let network = &self.data.network;
+        let net_label = if network.connected {
+            if network.connection.is_empty() {
+                match network.kind {
+                    NetKind::Wifi => "WIFI".to_string(),
+                    NetKind::Ethernet => "ETH".to_string(),
+                    _ => "NET".to_string(),
+                }
+            } else {
+                short_label(&network.connection, 9)
+            }
+        } else if network.connecting {
+            "WAIT".to_string()
+        } else {
+            "OFF".to_string()
+        };
+        let net_title = if network.connected {
+            format!(
+                "Network: {} ({})",
+                if network.connection.is_empty() {
+                    net_label.as_str()
+                } else {
+                    network.connection.as_str()
+                },
+                match network.kind {
+                    NetKind::Wifi => "Wi-Fi",
+                    NetKind::Ethernet => "Ethernet",
+                    NetKind::Other => "Connected",
+                    NetKind::None => "Network",
+                }
+            )
+        } else if network.connecting {
+            "Network: connecting...".to_string()
+        } else {
+            "Network: disconnected (click to open editor)".to_string()
+        };
+        ring1.push(Ring1Entry {
+            kind: Ring1Kind::Network,
+            title: net_title,
+            label: net_label,
+            icon: None,
+            attention: false,
+            slider: None,
+        });
+
+        let audio = &self.data.audio;
+        let audio_volume = self
+            .audio_pending
+            .map(|(v, _)| v)
+            .unwrap_or(audio.volume)
+            .clamp(0, 100);
+        let audio_label = if audio.available {
+            format!("{audio_volume}%")
+        } else {
+            "--".to_string()
+        };
+        let audio_title = if audio.available {
+            format!(
+                "Volume: {}{} - drag slider, right-click to mute",
+                audio_volume,
+                if audio.muted { "% (muted)" } else { "%" }
+            )
+        } else {
+            "Audio: no sink found".to_string()
+        };
+        ring1.push(Ring1Entry {
+            kind: Ring1Kind::Audio,
+            title: audio_title,
+            label: audio_label,
+            icon: None,
+            attention: false,
+            slider: audio.available.then_some(audio_volume as f32 / 100.0),
+        });
+
+        let brightness = &self.data.brightness;
+        let brightness_percent = self
+            .brightness_pending
+            .map(|(v, _)| v)
+            .unwrap_or(brightness.percent)
+            .clamp(0, 100);
+        let bright_label = if brightness.available {
+            format!("{brightness_percent}%")
+        } else {
+            "--".to_string()
+        };
+        let bright_title = if brightness.available {
+            format!("Brightness: {brightness_percent}% - drag slider")
+        } else {
+            "Brightness: no backlight found".to_string()
+        };
+        ring1.push(Ring1Entry {
+            kind: Ring1Kind::Brightness,
+            title: bright_title,
+            label: bright_label,
+            icon: None,
+            attention: false,
+            slider: brightness
+                .available
+                .then_some(brightness_percent as f32 / 100.0),
+        });
+
+        let battery = &self.data.battery;
+        let bat_label = if battery.present {
+            format!("{}%", battery.percent)
+        } else {
+            "--".to_string()
+        };
+        let bat_title = if battery.present {
+            format!("Battery: {}% {}", battery.percent, battery.status)
+        } else {
+            "Battery: not found".to_string()
+        };
+        ring1.push(Ring1Entry {
+            kind: Ring1Kind::Battery,
+            title: bat_title,
+            label: bat_label,
+            icon: None,
+            attention: battery.present && battery.percent <= 15 && !battery.charging,
+            slider: None,
+        });
+
+        let mut ring2 = Vec::new();
+        for (idx, win) in windows.iter().enumerate() {
+            if win.closing || !win.surface.alive() {
+                continue;
+            }
+            let (title, app_id) = window_identity(win.surface.wl_surface());
+            let app_id_str = app_id.clone().unwrap_or_default();
+            let icon_name = self
+                .apps
+                .iter()
+                .find(|a| {
+                    !app_id_str.is_empty() && a.app_id.eq_ignore_ascii_case(&app_id_str)
+                })
+                .or_else(|| {
+                    if title.is_empty() {
+                        None
+                    } else {
+                        self.apps.iter().find(|a| {
+                            title.to_lowercase().contains(&a.name.to_lowercase())
+                        })
+                    }
+                })
+                .and_then(|a| a.icon.as_deref())
+                .and_then(|n| self.icons.resolve_name(n));
+            let title = if title.is_empty() {
+                if app_id_str.is_empty() {
+                    "Window".to_string()
+                } else {
+                    app_id_str.clone()
+                }
+            } else {
+                title
+            };
+            ring2.push(Ring2Entry {
+                window_idx: idx,
+                title,
+                app_id: app_id_str,
+                icon: icon_name,
+                focused: idx == focused_idx,
+            });
+        }
+
+        let page_count = self.apps.len().div_ceil(RADIAL_APPS_PER_PAGE).max(1);
+        self.app_page = self.app_page.min(page_count - 1);
+        let start = self.app_page * RADIAL_APPS_PER_PAGE;
+        let end = (start + RADIAL_APPS_PER_PAGE).min(self.apps.len());
+        let mut app_entries = Vec::new();
+        for (app_index, app) in self.apps.iter().enumerate().take(end).skip(start) {
+            let icon = app
+                .icon
+                .as_deref()
+                .and_then(|n| self.icons.resolve_name(n));
+            app_entries.push(AppEntryView {
+                app_index,
+                name: app.name.clone(),
+                icon,
+            });
+        }
+
+        let layout = radial_compute_layout(
+            ring1.len(),
+            ring2.len(),
+            self.app_menu_open,
+            app_entries.len(),
+        );
+        let hovered = radial_hit_test_local(
+            &layout,
+            ring1.len(),
+            ring2.len(),
+            self.app_menu_open,
+            app_entries.len(),
+            radial_local_coords(
+                cursor,
+                win_size.w,
+                win_size.h,
+                layout.used,
+            ),
+        );
+        let hover_text = hovered
+            .map(|hit| hover_label(hit, &ring1, &ring2, &app_entries))
+            .unwrap_or_default();
+        self.hovered = hovered;
+
+        // Hover springs: underdamped, so a newly hovered item pops past its
+        // hover size and bounces back to it (~0.4s settle). Integrated in
+        // rebuild() because sync() forces a rebuild every frame while any
+        // spring is unsettled.
+        if let Some(hit) = hovered {
+            let key = match hit {
+                RadialHit::Center => Some((2u8, 0usize)),
+                RadialHit::Ring1(i) => Some((0u8, i)),
+                RadialHit::Ring2(i) => Some((1u8, i)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.springs.entry(key).or_insert((0.0, 0.0));
+            }
+        }
+        let spring_target = |key: &(u8, usize)| -> f32 {
+            match (key.0, hovered) {
+                (0, Some(RadialHit::Ring1(i))) if i == key.1 => 1.0,
+                (1, Some(RadialHit::Ring2(i))) if i == key.1 => 1.0,
+                (2, Some(RadialHit::Center)) if key.1 == 0 => 1.0,
+                _ => 0.0,
+            }
+        };
+        let dt = self.anim_dt.clamp(0.0, 0.05);
+        if dt > 0.0 {
+            self.springs.retain(|key, (x, v)| {
+                let t = spring_target(key);
+                *v += (220.0 * (t - *x) - 11.0 * *v) * dt;
+                *x += *v * dt;
+                if (t - *x).abs() < 0.002 && v.abs() < 0.02 {
+                    *x = t;
+                    *v = 0.0;
+                }
+                !(*x == 0.0 && *v == 0.0)
+            });
+        }
+
+        // Animation snapshot for the rasterizer: staggered fly-out from the
+        // center on open, spring values, panel cell entrances, pulse phase.
+        let open_elapsed = self
+            .opened_at
+            .map_or(99.0, |t| t.elapsed().as_secs_f32());
+        let panel_elapsed = self
+            .panel_at
+            .map_or(99.0, |t| t.elapsed().as_secs_f32());
+        let stag = |i: usize, base: f32, step: f32| {
+            ease_out_back(((open_elapsed - base - i as f32 * step) / 0.55).clamp(0.0, 1.0))
+        };
+        let spring_at = |kind: u8, i: usize| {
+            self.springs.get(&(kind, i)).map_or(0.0, |s| s.0)
+        };
+        let anim = RadialAnim {
+            fade: (open_elapsed / 0.35).clamp(0.0, 1.0),
+            center_e: ease_out_back((open_elapsed / 0.45).clamp(0.0, 1.0)),
+            center_hover: spring_at(2, 0),
+            open1: (0..ring1.len()).map(|i| stag(i, 0.0, 0.045)).collect(),
+            open2: (0..ring2.len()).map(|i| stag(i, 0.10, 0.030)).collect(),
+            hover1: (0..ring1.len()).map(|i| spring_at(0, i)).collect(),
+            hover2: (0..ring2.len()).map(|i| spring_at(1, i)).collect(),
+            panel_e: (0..app_entries.len())
+                .map(|i| {
+                    ease_out_back(
+                        ((panel_elapsed - i as f32 * 0.04) / 0.40).clamp(0.0, 1.0),
+                    )
+                })
+                .collect(),
+            pulse: 0.5 + 0.5 * (open_elapsed * 7.0).sin(),
+        };
+
+        self.view = Some(RadialView {
+            layout,
+            anim,
+            clock,
+            date,
+            ring1,
+            ring2,
+            app_menu_open: self.app_menu_open,
+            app_page: self.app_page,
+            app_pages: page_count,
+            app_entries,
+            hovered,
+            hover_text,
+        });
+    }
+
+    pub fn hit_test(&self, cursor: (f64, f64), win_size: Size<i32, Physical>) -> Option<RadialHit> {
+        let view = self.view.as_ref()?;
+        let local = radial_local_coords(cursor, win_size.w, win_size.h, view.layout.used);
+        radial_hit_test_local(
+            &view.layout,
+            view.ring1.len(),
+            view.ring2.len(),
+            view.app_menu_open,
+            view.app_entries.len(),
+            local,
+        )
+    }
+}
+
+fn hover_label(
+    hit: RadialHit,
+    ring1: &[Ring1Entry],
+    ring2: &[Ring2Entry],
+    apps: &[AppEntryView],
+) -> String {
+    match hit {
+        RadialHit::Center => "APPS".to_string(),
+        RadialHit::Ring1(i) => ring1
+            .get(i)
+            .map(|e| e.title.clone())
+            .unwrap_or_default(),
+        RadialHit::Ring2(i) => ring2
+            .get(i)
+            .map(|e| e.title.clone())
+            .unwrap_or_default(),
+        RadialHit::AppEntry(i) => apps
+            .get(i)
+            .map(|e| e.name.clone())
+            .unwrap_or_default(),
+        RadialHit::AppPrev | RadialHit::AppNext => "PAGE".to_string(),
+        RadialHit::Panel => String::new(),
+    }
+}
+
+
+fn needed_ring_radius(n: usize, base: f32, item_r: f32, gap: f32) -> f32 {
+    if n < 2 {
+        return base;
+    }
+    let half_angle = std::f32::consts::PI / n as f32;
+    let needed = (item_r + gap * 0.5) / half_angle.sin();
+    base.max(needed)
+}
+
+fn radial_compute_layout(n1: usize, n2: usize, app_menu_open: bool, app_count: usize) -> RadialLayout {
+    let center_r = 86.0_f32;
+    let ring1_item_r = 30.0_f32;
+    let ring2_item_r = 26.0_f32;
+    let r1 = needed_ring_radius(n1.max(1), 176.0, ring1_item_r, 14.0);
+    let r2_base = (r1 + 108.0).max(282.0);
+    let r2 = needed_ring_radius(n2.max(1), r2_base, ring2_item_r, 16.0);
+    let r2_capped = r2.min((RADIAL_CANVAS as f32) * 0.5 - ring2_item_r - 10.0);
+    let ring_used = ((r2_capped + ring2_item_r + 16.0) * 2.0).ceil() as i32;
+    let panel_used = ((RADIAL_APP_PANEL_W.max(RADIAL_APP_PANEL_H) + 52.0).ceil()) as i32;
+    let used = if app_menu_open {
+        panel_used.min(RADIAL_CANVAS)
+    } else {
+        ring_used.max(520).min(RADIAL_CANVAS)
+    };
+    let cx = used as f32 * 0.5;
+    let cy = used as f32 * 0.5;
+
+    let mut ring1_pos = Vec::with_capacity(n1);
+    for i in 0..n1 {
+        let a = -std::f32::consts::FRAC_PI_2
+            + (i as f32) * std::f32::consts::TAU / n1.max(1) as f32;
+        ring1_pos.push((cx + a.cos() * r1, cy + a.sin() * r1));
+    }
+    let mut ring2_pos = Vec::with_capacity(n2);
+    for i in 0..n2 {
+        let a = -std::f32::consts::FRAC_PI_2
+            + (i as f32) * std::f32::consts::TAU / n2.max(1) as f32;
+        ring2_pos.push((cx + a.cos() * r2_capped, cy + a.sin() * r2_capped));
+    }
+
+    let panel = Rect {
+        x: cx - RADIAL_APP_PANEL_W * 0.5,
+        y: cy - RADIAL_APP_PANEL_H * 0.5,
+        w: RADIAL_APP_PANEL_W,
+        h: RADIAL_APP_PANEL_H,
+    };
+    let prev_rect = Rect {
+        x: panel.x + panel.w - 138.0,
+        y: panel.y + 14.0,
+        w: 40.0,
+        h: 36.0,
+    };
+    let next_rect = Rect {
+        x: panel.x + panel.w - 54.0,
+        y: panel.y + 14.0,
+        w: 40.0,
+        h: 36.0,
+    };
+    let mut app_cells = Vec::new();
+    if app_menu_open {
+        let pad_x = 22.0;
+        let gap_x = 12.0;
+        let cell_w = (panel.w - pad_x * 2.0 - gap_x) * 0.5;
+        let cell_h = 58.0_f32;
+        let grid_top = panel.y + 66.0;
+        let cols = 2usize;
+        for i in 0..app_count {
+            let col = i % cols;
+            let row = i / cols;
+            app_cells.push(Rect {
+                x: panel.x + pad_x + col as f32 * (cell_w + gap_x),
+                y: grid_top + row as f32 * cell_h,
+                w: cell_w,
+                h: cell_h - 6.0,
+            });
+        }
+    }
+
+    RadialLayout {
+        used,
+        cx,
+        cy,
+        center_r,
+        ring1_r: r1,
+        ring1_item_r,
+        ring2_r: r2_capped,
+        ring2_item_r,
+        ring1_pos,
+        ring2_pos,
+        panel,
+        prev_rect,
+        next_rect,
+        app_cells,
+    }
+}
+
+pub(crate) fn radial_overlay_rect(used: i32, win_w: i32, win_h: i32) -> (f32, f32, f32) {
+    let used_f = used.max(1) as f32;
+    let fit = ((win_w as f32 * 0.96) / used_f)
+        .min((win_h as f32 * 0.96) / used_f)
+        .min(1.0)
+        .max(0.05);
+    // Snap to whole output pixels so the overlay's pixel-art text and edges
+    // stay crisp instead of shimmering between texels.
+    let disp = (used_f * fit).round().max(1.0);
+    let scale = disp / used_f;
+    (
+        ((win_w as f32 - disp) * 0.5).round(),
+        ((win_h as f32 - disp) * 0.5).round(),
+        scale,
+    )
+}
+
+fn radial_local_coords(cursor: (f64, f64), win_w: i32, win_h: i32, used: i32) -> (f32, f32) {
+    let (left, top, scale) = radial_overlay_rect(used, win_w.max(1), win_h.max(1));
+    (
+        ((cursor.0 as f32) - left) / scale,
+        ((cursor.1 as f32) - top) / scale,
+    )
+}
+
+fn radial_hit_test_local(
+    layout: &RadialLayout,
+    n1: usize,
+    n2: usize,
+    app_menu_open: bool,
+    app_count: usize,
+    local: (f32, f32),
+) -> Option<RadialHit> {
+    if app_menu_open {
+        if layout.prev_rect.contains(local.0, local.1) {
+            return Some(RadialHit::AppPrev);
+        }
+        if layout.next_rect.contains(local.0, local.1) {
+            return Some(RadialHit::AppNext);
+        }
+        for (i, cell) in layout.app_cells.iter().enumerate().take(app_count) {
+            if cell.contains(local.0, local.1) {
+                return Some(RadialHit::AppEntry(i));
+            }
+        }
+        if layout.panel.contains(local.0, local.1) {
+            return Some(RadialHit::Panel);
+        }
+        return None;
+    }
+
+    let dist = |p: (f32, f32)| ((local.0 - p.0).powi(2) + (local.1 - p.1).powi(2)).sqrt();
+    if dist((layout.cx, layout.cy)) <= layout.center_r {
+        return Some(RadialHit::Center);
+    }
+    for i in 0..n1 {
+        if let Some(&p) = layout.ring1_pos.get(i) {
+            if dist(p) <= layout.ring1_item_r + 4.0 {
+                return Some(RadialHit::Ring1(i));
+            }
+        }
+    }
+    for i in 0..n2 {
+        if let Some(&p) = layout.ring2_pos.get(i) {
+            if dist(p) <= layout.ring2_item_r + 4.0 {
+                return Some(RadialHit::Ring2(i));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// CPU rasterizer
+// ---------------------------------------------------------------------------
+
+
+const BG_ITEM: [u8; 3] = [21, 24, 36];
+const BORDER_COLOR: [u8; 3] = [158, 230, 250];
+const HOVER_COLOR: [u8; 3] = [245, 169, 184];
+const TEXT_MAIN: [u8; 3] = [240, 245, 255];
+const TEXT_DIM: [u8; 3] = [180, 192, 214];
+
+pub(crate) fn radial_rasterize(view: &RadialView) -> Vec<u8> {
+    let used = view.layout.used.clamp(1, RADIAL_CANVAS);
+    let mut c = Canvas::new(used, used);
+    let l = &view.layout;
+
+    if view.app_menu_open {
+        draw_app_menu(&mut c, view);
+        return c.buf;
+    }
+
+    let fade = view.anim.fade.clamp(0.0, 1.0);
+    // Subtle dotted ring guides (fade in with the menu).
+    for (ring_r, base_alpha) in [(l.ring1_r, 0.22_f32), (l.ring2_r, 0.18_f32)] {
+        if ring_r <= 0.0 {
+            continue;
+        }
+        let dots = 56usize;
+        for k in 0..dots {
+            let a = k as f32 * std::f32::consts::TAU / dots as f32;
+            c.fill_circle(
+                l.cx + a.cos() * ring_r,
+                l.cy + a.sin() * ring_r,
+                1.5,
+                BORDER_COLOR,
+                base_alpha * fade,
+            );
+        }
+    }
+
+    // --- Center circle -----------------------------------------------------
+    let center_hover = view.hovered == Some(RadialHit::Center);
+    let hs = view.anim.center_hover;
+    // Pop-in scale from the open bounce (overshoots slightly past 1).
+    let cr = l.center_r * (0.35 + 0.65 * view.anim.center_e).max(0.05) * (1.0 + 0.06 * hs);
+    let ca = fade.min(1.0);
+    c.fill_circle(l.cx + 3.0, l.cy + 6.0, cr, [0, 0, 0], 0.38 * ca);
+    c.fill_circle(l.cx, l.cy, cr, [17, 20, 31], 0.94 * ca);
+    c.fill_circle(l.cx, l.cy - cr * 0.16, cr * 0.82, [34, 41, 60], 0.45 * ca);
+    c.stroke_circle(
+        l.cx,
+        l.cy,
+        cr,
+        2.2 + 1.3 * hs.max(0.0),
+        if center_hover { HOVER_COLOR } else { BORDER_COLOR },
+        (if center_hover { 1.0 } else { 0.72 }) * ca,
+    );
+    // Inner decorative ring.
+    c.stroke_circle(l.cx, l.cy, cr - 11.0, 1.2, BORDER_COLOR, 0.28 * ca);
+    if hs > 0.01 {
+        c.stroke_circle(l.cx, l.cy, cr + 4.5, 2.0, HOVER_COLOR, 0.45 * hs.clamp(0.0, 1.0) * ca);
+        c.stroke_circle(l.cx, l.cy, cr + 9.0, 1.6, HOVER_COLOR, 0.16 * hs.clamp(0.0, 1.0) * ca);
+    }
+
+    // App menu grid button.
+    let gx = l.cx;
+    let gy = l.cy - 54.0;
+    let cell = 5.0_f32;
+    let gap = 3.0_f32;
+    for row in 0..3 {
+        for col in 0..3 {
+            let x = gx + (col as f32 - 1.0) * (cell + gap) - cell * 0.5;
+            let y = gy + (row as f32 - 1.0) * (cell + gap) - cell * 0.5;
+            c.fill_round_rect(x, y, cell, cell, 1.2, if center_hover { HOVER_COLOR } else { BORDER_COLOR }, 0.95 * ca);
+        }
+    }
+    let cx_i = l.cx as i32;
+    c.draw_text_centered(
+        cx_i,
+        (l.cy - 36.0) as i32,
+        1,
+        if view.app_menu_open { "CLOSE APPS" } else { "APPS" },
+        TEXT_DIM,
+        0.95 * ca,
+        (l.center_r * 1.7) as i32,
+    );
+    c.draw_text_centered(
+        cx_i,
+        (l.cy - 19.0) as i32,
+        2,
+        &view.clock,
+        TEXT_MAIN,
+        1.0 * ca,
+        (l.center_r * 1.7) as i32,
+    );
+    c.draw_text_centered(
+        cx_i,
+        (l.cy + 3.0) as i32,
+        1,
+        &view.date,
+        TEXT_DIM,
+        0.95 * ca,
+        (l.center_r * 1.7) as i32,
+    );
+    if !view.hover_text.is_empty() && view.hovered != Some(RadialHit::Center) {
+        c.draw_text_centered(
+            cx_i,
+            (l.cy + 17.0) as i32,
+            1,
+            &view.hover_text,
+            [210, 225, 240],
+            0.9 * ca,
+            (l.center_r * 1.7) as i32,
+        );
+    }
+
+    // --- First ring: tray + system indicators ------------------------------
+    for (i, entry) in view.ring1.iter().enumerate() {
+        let Some(&(fx, fy)) = l.ring1_pos.get(i) else { continue };
+        let hovered = view.hovered == Some(RadialHit::Ring1(i));
+        // Open bounce: items fly out from the center with a stagger and
+        // overshoot, then settle. Hover spring scales the disc up (+glow).
+        let e = view.anim.open1.get(i).copied().unwrap_or(1.0);
+        let hs = view.anim.hover1.get(i).copied().unwrap_or(0.0);
+        let x = l.cx + (fx - l.cx) * e;
+        let y = l.cy + (fy - l.cy) * e;
+        let ia = e.clamp(0.0, 1.0);
+        let r = l.ring1_item_r * (0.35 + 0.65 * e).max(0.05) * (1.0 + 0.20 * hs);
+        let hsc = hs.clamp(0.0, 1.0);
+        // Soft shadow + face with a lighter top (cheap vertical gradient).
+        c.fill_circle(x + 2.5, y + 4.5, r, [0, 0, 0], 0.34 * ia);
+        c.fill_circle(x, y, r, BG_ITEM, 0.94 * ia);
+        c.fill_circle(x, y - r * 0.18, r * 0.80, [38, 45, 66], 0.50 * ia);
+        c.arc(x, y, r * 0.76, -2.35, -0.79, 2.0, [255, 255, 255], 0.16 * ia);
+        let (border, border_a) = if hovered {
+            (HOVER_COLOR, 1.0)
+        } else if entry.attention {
+            ([250, 200, 120], 0.60 + 0.40 * view.anim.pulse)
+        } else {
+            (BORDER_COLOR, 0.62)
+        };
+        c.stroke_circle(x, y, r, 2.0 + 1.2 * hs.max(0.0), border, border_a * ia);
+        if entry.attention && !hovered {
+            c.stroke_circle(x, y, r + 4.0, 1.8, [250, 200, 120], 0.35 * view.anim.pulse * ia);
+        }
+        if hs > 0.01 {
+            c.stroke_circle(x, y, r + 3.5, 2.2, HOVER_COLOR, 0.45 * hsc * ia);
+            c.stroke_circle(x, y, r + 8.0, 1.6, HOVER_COLOR, 0.16 * hsc * ia);
+        }
+        c.draw_system_icon(entry, x, y, r, hovered);
+        if !entry.label.is_empty() && ia > 0.05 {
+            // Readable pill behind the label.
+            let label_w = Canvas::text_width(&entry.label, 1, entry.label.chars().count()) as f32;
+            let label_y = y + r + 6.0;
+            c.fill_round_rect(
+                x - label_w * 0.5 - 6.0,
+                label_y - 2.0,
+                label_w + 12.0,
+                12.0,
+                6.0,
+                [10, 12, 20],
+                0.55 * ia,
+            );
+            c.draw_text_centered(
+                x as i32,
+                label_y as i32,
+                1,
+                &entry.label,
+                if hovered { TEXT_MAIN } else { TEXT_DIM },
+                0.95 * ia,
+                (r * 3.2) as i32,
+            );
+        }
+    }
+
+    // --- Second ring: running application icons ----------------------------
+    for (i, entry) in view.ring2.iter().enumerate() {
+        let Some(&(fx, fy)) = l.ring2_pos.get(i) else { continue };
+        let hovered = view.hovered == Some(RadialHit::Ring2(i));
+        let e = view.anim.open2.get(i).copied().unwrap_or(1.0);
+        let hs = view.anim.hover2.get(i).copied().unwrap_or(0.0);
+        let x = l.cx + (fx - l.cx) * e;
+        let y = l.cy + (fy - l.cy) * e;
+        let ia = e.clamp(0.0, 1.0);
+        let r = l.ring2_item_r * (0.35 + 0.65 * e).max(0.05) * (1.0 + 0.22 * hs);
+        let hsc = hs.clamp(0.0, 1.0);
+        let ring_col = if hovered {
+            HOVER_COLOR
+        } else if entry.focused {
+            [170, 240, 220]
+        } else {
+            BORDER_COLOR
+        };
+        c.fill_circle(x + 2.5, y + 4.5, r, [0, 0, 0], 0.34 * ia);
+        c.fill_circle(x, y, r, BG_ITEM, 0.95 * ia);
+        c.fill_circle(x, y - r * 0.18, r * 0.80, [38, 45, 66], 0.50 * ia);
+        c.arc(x, y, r * 0.76, -2.35, -0.79, 2.0, [255, 255, 255], 0.16 * ia);
+        c.stroke_circle(
+            x,
+            y,
+            r,
+            (if hovered || entry.focused { 2.6 } else { 1.8 }) + 1.1 * hs.max(0.0),
+            ring_col,
+            (if hovered || entry.focused { 1.0 } else { 0.55 }) * ia,
+        );
+        if hs > 0.01 {
+            c.stroke_circle(x, y, r + 3.5, 2.2, HOVER_COLOR, 0.45 * hsc * ia);
+            c.stroke_circle(x, y, r + 8.0, 1.6, HOVER_COLOR, 0.16 * hsc * ia);
+        }
+        if entry.focused && ia > 0.05 {
+            // Marker dot for the focused window, just outside its disc.
+            c.fill_circle(x, y + r + 6.0, 2.6, [170, 240, 220], 0.9 * ia);
+        }
+        if let Some(ref icon) = entry.icon {
+            c.draw_icon(icon, x, y, r * 0.74);
+        } else {
+            let seed = if entry.app_id.is_empty() {
+                entry.title.as_str()
+            } else {
+                entry.app_id.as_str()
+            };
+            let col = hash_color(seed);
+            c.draw_glyph_icon(&entry.title, x, y, r * 0.78, col, [158, 230, 250]);
+        }
+    }
+
+    c.buf
+}
+
+fn draw_app_menu(c: &mut Canvas, view: &RadialView) {
+    let l = &view.layout;
+    let p = l.panel;
+    // Drop shadow + a soft top sheen for depth.
+    c.fill_round_rect(p.x + 5.0, p.y + 9.0, p.w, p.h, 18.0, [0, 0, 0], 0.40);
+    c.fill_round_rect(p.x, p.y, p.w, p.h, 18.0, [17, 20, 31], 0.97);
+    c.fill_round_rect(p.x + 3.0, p.y + 3.0, p.w - 6.0, 54.0, 15.0, [36, 43, 62], 0.35);
+    c.stroke_round_rect(p.x, p.y, p.w, p.h, 18.0, 2.2, BORDER_COLOR, 0.82);
+    c.line(p.x + 24.0, p.y + 58.0, p.x + 200.0, p.y + 58.0, 2.0, BORDER_COLOR, 0.45);
+
+    c.draw_text(
+        (p.x + 24.0) as i32,
+        (p.y + 22.0) as i32,
+        2,
+        "APPLICATIONS",
+        TEXT_MAIN,
+        1.0,
+        16,
+    );
+    let page_txt = format!("{}/{}", view.app_page + 1, view.app_pages.max(1));
+    c.draw_text_centered(
+        (p.x + p.w - 116.0) as i32,
+        (p.y + 30.0) as i32,
+        1,
+        &page_txt,
+        TEXT_DIM,
+        0.95,
+        80,
+    );
+
+    for (rect, prev) in [(&l.prev_rect, true), (&l.next_rect, false)] {
+        let hovered = if prev {
+            view.hovered == Some(RadialHit::AppPrev)
+        } else {
+            view.hovered == Some(RadialHit::AppNext)
+        };
+        c.fill_round_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            8.0,
+            if hovered { [46, 55, 78] } else { BG_ITEM },
+            0.95,
+        );
+        c.stroke_round_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            8.0,
+            1.8,
+            if hovered { HOVER_COLOR } else { BORDER_COLOR },
+            if hovered { 1.0 } else { 0.62 },
+        );
+        let label = if prev { "<" } else { ">" };
+        c.draw_text_centered(
+            (rect.x + rect.w * 0.5) as i32,
+            (rect.y + rect.h * 0.5 - 8.0) as i32,
+            2,
+            label,
+            TEXT_MAIN,
+            1.0,
+            30,
+        );
+    }
+
+    if view.app_entries.is_empty() {
+        c.draw_text_centered(
+            l.cx as i32,
+            l.cy as i32 - 8,
+            1,
+            "NO APPLICATIONS FOUND",
+            TEXT_DIM,
+            0.95,
+            300,
+        );
+    }
+
+    for (i, entry) in view.app_entries.iter().enumerate() {
+        let Some(cell) = l.app_cells.get(i) else { continue };
+        let hovered = view.hovered == Some(RadialHit::AppEntry(i));
+        // Entrance: cells slide up into place with a slight overshoot and
+        // fade in, staggered. Hovered cells lift a touch with a shadow.
+        let e = view.anim.panel_e.get(i).copied().unwrap_or(1.0);
+        let ea = e.clamp(0.0, 1.0);
+        let dy = (1.0 - e) * 16.0 - if hovered { 2.0 } else { 0.0 };
+        let cell = Rect { x: cell.x, y: cell.y + dy, w: cell.w, h: cell.h };
+        if hovered {
+            c.fill_round_rect(cell.x + 2.0, cell.y + 5.0, cell.w, cell.h, 10.0, [0, 0, 0], 0.35 * ea);
+            c.fill_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, [46, 55, 78], 0.95 * ea);
+            c.stroke_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, 1.8, HOVER_COLOR, 0.85 * ea);
+        } else {
+            c.fill_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, [24, 28, 42], 0.55 * ea);
+        }
+        let icon_cx = cell.x + 30.0;
+        let icon_cy = cell.y + cell.h * 0.5;
+        let icon_r = if hovered { 21.5 } else { 19.0 };
+        if let Some(ref icon) = entry.icon {
+            c.draw_icon(icon, icon_cx, icon_cy, icon_r);
+        } else {
+            let col = hash_color(&entry.name);
+            c.draw_glyph_icon(&entry.name, icon_cx, icon_cy, icon_r - 1.0, col, [158, 230, 250]);
+        }
+        c.draw_text(
+            (cell.x + 58.0) as i32,
+            (icon_cy - 8.0) as i32,
+            2,
+            &entry.name,
+            if hovered { TEXT_MAIN } else { [225, 233, 247] },
+            0.98 * ea,
+            (((cell.w - 68.0) / 16.0).max(1.0)) as usize,
+        );
+    }
+
+    c.draw_text_centered(
+        l.cx as i32,
+        (p.y + p.h - 30.0) as i32,
+        1,
+        "SCROLL OR CLICK ARROWS - ESC CLOSE",
+        TEXT_DIM,
+        0.85,
+        500,
+    );
+}
+
+
+impl Canvas {
+    fn text_width(text: &str, scale: i32, max_chars: usize) -> i32 {
+        text.chars().take(max_chars).count() as i32 * 8 * scale
+    }
+
+    fn draw_radial_slider(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        width: f32,
+        fraction: f32,
+        rgb: [u8; 3],
+        hovered: bool,
+    ) {
+        let frac = fraction.clamp(0.0, 1.0);
+        let h = 4.0_f32;
+        let x = cx - width * 0.5;
+        let y = cy - h * 0.5;
+        self.fill_round_rect(x, y, width, h, h * 0.5, [58, 67, 92], 0.95);
+        let fill_w = width * frac;
+        if fill_w > 0.5 {
+            self.fill_round_rect(x, y, fill_w, h, h * 0.5, rgb, 1.0);
+        }
+        let knob_x = x + fill_w;
+        let kr = if hovered { 5.6 } else { 4.8 };
+        if hovered {
+            self.stroke_circle(knob_x, cy, kr + 2.6, 1.8, rgb, 0.45);
+        }
+        self.fill_circle(knob_x, cy, kr + 1.2, [14, 17, 27], 0.85);
+        self.fill_circle(knob_x, cy, kr, [245, 248, 255], 1.0);
+        self.stroke_circle(knob_x, cy, kr, 1.2, rgb, 0.9);
+    }
+
+    fn draw_system_icon(&mut self, entry: &Ring1Entry, cx: f32, cy: f32, r: f32, hovered: bool) {
+        let fg = [230, 240, 252];
+        let accent = [158, 230, 250];
+        match &entry.kind {
+            Ring1Kind::Network => {
+                let connected = entry.label != "OFF" && entry.label != "WAIT";
+                let (icon_fg, alpha) = if connected { (accent, 1.0) } else { ([150, 158, 175], 0.75) };
+                // Infer wifi vs ethernet from title/label
+                let wifi = entry.title.contains("Wi-Fi") || entry.label == "WIFI";
+                if wifi || (connected && !entry.title.contains("Ethernet")) {
+                    let base_y = cy + r * 0.34;
+                    let base_x = cx;
+                    for (idx, frac) in [0.38_f32, 0.64, 0.90].iter().enumerate() {
+                        let rr = r * *frac;
+                        self.arc(
+                            base_x,
+                            base_y,
+                            rr,
+                            -std::f32::consts::PI * 0.82,
+                            -std::f32::consts::PI * 0.18,
+                            3.0,
+                            icon_fg,
+                            alpha,
+                        );
+                        let _ = idx;
+                    }
+                    self.fill_circle(base_x, base_y, 3.0, icon_fg, alpha);
+                } else if connected {
+                    // Ethernet/globe: monitor + stand.
+                    self.stroke_circle(cx, cy - r * 0.08, r * 0.38, 2.5, icon_fg, alpha);
+                    self.line(cx - r * 0.38, cy - r * 0.08, cx + r * 0.38, cy - r * 0.08, 2.0, icon_fg, alpha);
+                    self.line(cx, cy - r * 0.46, cx, cy + r * 0.30, 2.0, icon_fg, alpha);
+                    self.line(cx - r * 0.28, cy + r * 0.50, cx + r * 0.28, cy + r * 0.50, 2.5, icon_fg, alpha);
+                    self.line(cx, cy + r * 0.30, cx, cy + r * 0.50, 2.5, icon_fg, alpha);
+                } else {
+                    self.stroke_circle(cx, cy, r * 0.42, 2.5, icon_fg, alpha);
+                    self.line(cx - r * 0.40, cy - r * 0.40, cx + r * 0.40, cy + r * 0.40, 3.0, [240, 120, 145], 1.0);
+                }
+            }
+            Ring1Kind::Audio => {
+                let available = entry.slider.is_some();
+                let muted = entry.title.contains("(muted)");
+                let col = if !available {
+                    [130, 138, 155]
+                } else if muted {
+                    [240, 130, 150]
+                } else {
+                    fg
+                };
+                let ir = r * 0.62;
+                let iy = cy - r * 0.22;
+                // Speaker body.
+                self.fill_round_rect(cx - ir * 0.52, iy - ir * 0.18, ir * 0.28, ir * 0.36, 2.0, col, 1.0);
+                for i in 0..(ir * 0.42) as i32 {
+                    let t = i as f32 / (ir * 0.42).max(1.0);
+                    let half = (ir * 0.12) + t * ir * 0.30;
+                    let x = (cx - ir * 0.26 + i as f32).round() as i32;
+                    let y0 = (iy - half).floor() as i32;
+                    let y1 = (iy + half).ceil() as i32;
+                    for y in y0..=y1 {
+                        self.blend(x, y, col, 1.0);
+                        self.blend(x + 1, y, col, 0.9);
+                    }
+                }
+                if available && !muted {
+                    for frac in [0.34_f32, 0.56] {
+                        self.arc(
+                            cx + ir * 0.12,
+                            iy,
+                            ir * frac,
+                            -std::f32::consts::FRAC_PI_3,
+                            std::f32::consts::FRAC_PI_3,
+                            2.0,
+                            accent,
+                            0.95,
+                        );
+                    }
+                } else if muted {
+                    self.line(
+                        cx - ir * 0.42,
+                        iy - ir * 0.42,
+                        cx + ir * 0.42,
+                        iy + ir * 0.42,
+                        2.6,
+                        [240, 130, 150],
+                        1.0,
+                    );
+                }
+                let slider_col = if !available {
+                    [100, 108, 126]
+                } else if muted {
+                    [240, 130, 150]
+                } else {
+                    accent
+                };
+                self.draw_radial_slider(
+                    cx,
+                    cy + r * 0.42,
+                    r * 1.5,
+                    entry.slider.unwrap_or(0.0),
+                    slider_col,
+                    hovered,
+                );
+            }
+            Ring1Kind::Brightness => {
+                let available = entry.slider.is_some();
+                let col = if available { [250, 213, 145] } else { [130, 138, 155] };
+                let ir = r * 0.29;
+                let iy = cy - r * 0.22;
+                self.fill_circle(cx, iy, ir, col, 1.0);
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::TAU / 8.0;
+                    let r0 = ir + 3.0;
+                    let r1 = ir + 4.5 + r * 0.13;
+                    self.line(
+                        cx + a.cos() * r0,
+                        iy + a.sin() * r0,
+                        cx + a.cos() * r1,
+                        iy + a.sin() * r1,
+                        2.0,
+                        col,
+                        0.95,
+                    );
+                }
+                self.draw_radial_slider(
+                    cx,
+                    cy + r * 0.42,
+                    r * 1.5,
+                    entry.slider.unwrap_or(0.0),
+                    if available { col } else { [100, 108, 126] },
+                    hovered,
+                );
+            }
+            Ring1Kind::Battery => {
+                let percent = entry
+                    .label
+                    .trim_end_matches('%')
+                    .parse::<i32>()
+                    .unwrap_or(0)
+                    .clamp(0, 100);
+                let body_w = r * 1.05;
+                let body_h = r * 0.62;
+                let bx = cx - body_w * 0.5 - 2.0;
+                let by = cy - body_h * 0.5;
+                self.stroke_round_rect(bx, by, body_w, body_h, 4.0, 2.4, fg, 0.95);
+                self.fill_round_rect(
+                    bx + body_w + 1.0,
+                    cy - r * 0.16,
+                    4.0,
+                    r * 0.32,
+                    1.5,
+                    fg,
+                    0.95,
+                );
+                let fill_col = if entry.label == "--" {
+                    [130, 138, 155]
+                } else if percent <= 15 {
+                    [240, 120, 145]
+                } else if percent <= 35 {
+                    [250, 200, 120]
+                } else {
+                    [150, 225, 180]
+                };
+                let inner_w = (body_w - 7.0).max(0.0) * percent as f32 / 100.0;
+                if inner_w > 0.5 {
+                    self.fill_round_rect(bx + 3.5, by + 3.5, inner_w, body_h - 7.0, 2.0, fill_col, 0.95);
+                }
+                if entry.title.contains("Charging") || entry.title.contains("Full") {
+                    // Small charging bolt.
+                    self.line(cx + 1.0, cy - r * 0.42, cx - r * 0.12, cy, 2.5, [255, 244, 180], 1.0);
+                    self.line(cx - r * 0.12, cy, cx + r * 0.04, cy, 2.5, [255, 244, 180], 1.0);
+                    self.line(cx + r * 0.04, cy, cx - r * 0.04, cy + r * 0.42, 2.5, [255, 244, 180], 1.0);
+                }
+            }
+            Ring1Kind::Tray { .. } => {
+                if let Some(ref icon) = entry.icon {
+                    self.draw_icon(icon, cx, cy, r * 0.80);
+                } else {
+                    let col = hash_color(&entry.title);
+                    self.draw_glyph_icon(&entry.title, cx, cy, r * 0.74, col, accent);
+                }
+            }
+        }
+    }
 }
