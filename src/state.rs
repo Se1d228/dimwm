@@ -1,9 +1,18 @@
-use std::{collections::HashSet, process::Command, thread, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    process::Command,
+    thread,
+    time::Instant,
+};
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 use smithay::{
     backend::{
-        allocator::{dmabuf::Dmabuf, gbm::GbmAllocator},
+        allocator::{
+            dmabuf::Dmabuf,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Fourcc,
+        },
         drm::{DrmDevice, DrmDeviceFd, GbmBufferedSurface},
         input::{
             AbsolutePositionEvent, Axis, ButtonState, InputEvent, InputTime, KeyState,
@@ -22,13 +31,19 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
+        drm::control::{
+            atomic::AtomicModeReq,
+            connector, crtc,
+            property::{Value as DrmPropertyValue, ValueType as DrmPropertyValueType},
+            AtomicCommitFlags, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags,
+        },
         input::Libinput,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1,
             shell::server::xdg_toplevel,
         },
         wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, GlobalId},
             protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
             DisplayHandle, Resource,
         },
@@ -68,13 +83,168 @@ use smithay::{
 };
 
 use crate::{
-    config::{normalize_sym, Action, Config, ModMask, MouseAction, MouseButton},
-    ring::{self, RingHit, RingMenu},
+    config::{
+        self, normalize_sym, Action, Config, Keybind, ModMask, MouseAction, MouseButton,
+        OutputConfig,
+    },
+    ring::{self, PanelHit, PanelStyle, RadialHit, RadialMenu, RingMenu, RingSliderKind},
     scene::{
-        compute_popup_model, compute_view_proj, dir_from_yaw_pitch, raycast_quad, Layer3D,
+        camera_eye, compute_popup_model, compute_view_proj, dir_from_yaw_pitch, raycast_quad,
+        Layer3D,
         Popup3D, Saved3DState, Window3D, FOV_Y_DEG, QUAD_HALF_H, QUAD_HALF_W,
     },
 };
+
+pub(crate) fn set_connector_max_bpc(
+    drm_fd: &DrmDeviceFd,
+    connector: connector::Handle,
+    depth: u32,
+) -> Result<u32, String> {
+    let props = drm_fd
+        .get_properties(connector)
+        .map_err(|e| format!("get_properties: {e}"))?;
+    for (prop_handle, _) in props.iter() {
+        let info = drm_fd
+            .get_property(*prop_handle)
+            .map_err(|e| format!("get_property: {e}"))?;
+        if info.name().to_str().ok() == Some("max bpc") {
+            let requested = depth as u64;
+            let value = match info.value_type() {
+                DrmPropertyValueType::UnsignedRange(min, max) => requested.clamp(min, max),
+                _ => requested,
+            };
+            let mut req = AtomicModeReq::new();
+            req.add_property(
+                connector,
+                *prop_handle,
+                DrmPropertyValue::UnsignedRange(value),
+            );
+            drm_fd
+                .atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+                .map_err(|e| format!("atomic commit: {e}"))?;
+            return Ok(value as u32);
+        }
+    }
+    Err("connector has no 'max bpc' property".into())
+}
+
+pub(crate) fn collect_available_modes(conn: &connector::Info) -> Vec<DisplayModeInfo> {
+    let mut modes: Vec<DisplayModeInfo> = conn
+        .modes()
+        .iter()
+        .map(|m| {
+            let (w, h) = m.size();
+            DisplayModeInfo {
+                w: w as i32,
+                h: h as i32,
+                refresh: m.vrefresh(),
+            }
+        })
+        .collect();
+    modes.sort_by(|a, b| {
+        b.w.cmp(&a.w)
+            .then_with(|| b.h.cmp(&a.h))
+            .then_with(|| b.refresh.cmp(&a.refresh))
+    });
+    modes.dedup();
+    modes
+}
+
+pub(crate) fn choose_drm_mode(
+    conn: &connector::Info,
+    out_cfg: &OutputConfig,
+    target_fps: u32,
+) -> Option<DrmMode> {
+    let modes = conn.modes();
+    if let Some((rw, rh)) = out_cfg.resolution {
+        let matching: Vec<DrmMode> = modes
+            .iter()
+            .copied()
+            .filter(|m| {
+                let (w, h) = m.size();
+                w as i32 == rw && h as i32 == rh
+            })
+            .collect();
+        if !matching.is_empty() {
+            if let Some(hz) = out_cfg.refresh {
+                return matching
+                    .into_iter()
+                    .min_by_key(|m| (m.vrefresh() as i32 - hz as i32).abs());
+            }
+            return matching.into_iter().max_by_key(|m| m.vrefresh());
+        }
+    }
+    if let Some(hz) = out_cfg.refresh {
+        if let Some(m) = modes.iter().copied().min_by_key(|m| {
+            let (w, h) = m.size();
+            let diff = (m.vrefresh() as i32 - hz as i32).abs();
+            (diff, -(w as i64 * h as i64))
+        }) {
+            return Some(m);
+        }
+    }
+    if target_fps > 0 {
+        modes
+            .iter()
+            .max_by_key(|m| {
+                let (w, h) = m.size();
+                let hz = m.vrefresh();
+                let fps_diff = (hz as i32 - target_fps as i32).abs();
+                (w as u64 * h as u64, -fps_diff)
+            })
+            .copied()
+    } else {
+        modes
+            .iter()
+            .max_by_key(|m| {
+                let (w, h) = m.size();
+                (w as u64 * h as u64, m.vrefresh())
+            })
+            .copied()
+    }
+    .or_else(|| {
+        modes
+            .iter()
+            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .copied()
+    })
+    .or_else(|| modes.first().copied())
+}
+
+pub(crate) fn create_tty_surface(
+    drm: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    renderer: &mut GlowRenderer,
+    id: String,
+    crtc: crtc::Handle,
+    conn_handle: connector::Handle,
+    drm_mode: DrmMode,
+) -> Result<TtyDisplaySurface, String> {
+    let drm_surface = drm
+        .create_surface(crtc, drm_mode, &[conn_handle])
+        .map_err(|e| format!("create_surface: {e}"))?;
+    let allocator = GbmAllocator::new(
+        gbm.clone(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    );
+    let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
+    let surface = GbmBufferedSurface::new(
+        drm_surface,
+        allocator,
+        &[Fourcc::Argb8888, Fourcc::Xrgb8888],
+        render_formats,
+    )
+    .map_err(|e| format!("GbmBufferedSurface: {e:?}"))?;
+    let size = Mode::from(drm_mode).size;
+    Ok(TtyDisplaySurface {
+        id,
+        crtc,
+        surface,
+        size,
+        waiting_for_vblank: false,
+        needs_redraw: true,
+    })
+}
 
 pub(crate) struct ClientState {
     pub compositor_state: CompositorClientState,
@@ -84,16 +254,48 @@ impl ClientData for ClientState {
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayModeInfo {
+    pub w: i32,
+    pub h: i32,
+    pub refresh: u32,
+}
+
+impl DisplayModeInfo {
+    pub fn label(&self) -> String {
+        format!("{}x{}@{}", self.w, self.h, self.refresh)
+    }
+}
+
+pub(crate) struct DisplayInit {
+    pub id: String,
+    pub mode: Mode,
+    pub mode_info: DisplayModeInfo,
+    pub refresh_hz: u32,
+    pub available_modes: Vec<DisplayModeInfo>,
+}
+
+pub(crate) struct TtyDisplaySurface {
+    pub id: String,
+    pub crtc: crtc::Handle,
+    pub surface: GbmBufferedSurface<GbmAllocator<DrmDeviceFd>, ()>,
+    pub size: Size<i32, Physical>,
+    pub waiting_for_vblank: bool,
+    /// Set when the shared scene changed and this output has not yet
+    /// presented the updated frame (e.g. it was waiting for vblank).
+    pub needs_redraw: bool,
+}
+
 pub(crate) enum ActiveBackend {
     Winit(WinitGraphicsBackend<GlowRenderer>),
     Tty {
-        surface: GbmBufferedSurface<GbmAllocator<DrmDeviceFd>, ()>,
+        displays: Vec<TtyDisplaySurface>,
+        active_display: usize,
         renderer: GlowRenderer,
         drm: DrmDevice,
+        gbm: GbmDevice<DrmDeviceFd>,
         libinput: Libinput,
         session: LibSeatSession,
-        size: Size<i32, Physical>,
-        waiting_for_vblank: bool,
     },
 }
 
@@ -108,7 +310,14 @@ impl ActiveBackend {
     pub fn size(&self) -> Size<i32, Physical> {
         match self {
             ActiveBackend::Winit(b) => b.window_size(),
-            ActiveBackend::Tty { size, .. } => *size,
+            ActiveBackend::Tty {
+                displays,
+                active_display,
+                ..
+            } => displays
+                .get(*active_display)
+                .map(|d| d.size)
+                .unwrap_or_else(|| (1, 1).into()),
         }
     }
 
@@ -116,15 +325,51 @@ impl ActiveBackend {
         matches!(self, ActiveBackend::Tty { .. })
     }
 
-    pub fn waiting_for_vblank(&self) -> bool {
-        matches!(
-            self,
-            ActiveBackend::Tty {
-                waiting_for_vblank: true,
-                ..
+    pub fn any_ready(&self) -> bool {
+        match self {
+            ActiveBackend::Winit(_) => true,
+            ActiveBackend::Tty { displays, .. } => {
+                displays.is_empty() || displays.iter().any(|d| !d.waiting_for_vblank)
             }
-        )
+        }
     }
+
+    pub fn set_active_display(&mut self, idx: usize) {
+        if let ActiveBackend::Tty {
+            displays,
+            active_display,
+            ..
+        } = self
+        {
+            if !displays.is_empty() {
+                *active_display = idx.min(displays.len() - 1);
+            }
+        }
+    }
+
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CameraState {
+    pub cam_pos: Vec3,
+    pub target_pos: Vec3,
+    pub cam_yaw: f32,
+    pub cam_pitch: f32,
+    pub cam_dist: f32,
+    pub target_yaw: f32,
+    pub target_pitch: f32,
+    pub target_dist: f32,
+}
+
+pub(crate) struct DisplaySlot {
+    pub id: String,
+    pub output: Output,
+    pub global: GlobalId,
+    pub mode: Mode,
+    pub mode_info: DisplayModeInfo,
+    pub refresh_hz: u32,
+    pub available_modes: Vec<DisplayModeInfo>,
+    pub camera: CameraState,
 }
 
 enum RaycastHit {
@@ -145,6 +390,19 @@ enum RaycastHit {
         coords: (f64, f64),
         norm: (f32, f32),
     },
+}
+
+fn next_palette(cur: [f32; 3], palette: &[[f32; 3]]) -> [f32; 3] {
+    let idx = palette
+        .iter()
+        .position(|c| {
+            (c[0] - cur[0]).abs() < 0.02
+                && (c[1] - cur[1]).abs() < 0.02
+                && (c[2] - cur[2]).abs() < 0.02
+        })
+        .map(|i| (i + 1) % palette.len())
+        .unwrap_or(0);
+    palette[idx]
 }
 
 pub(crate) struct State {
@@ -180,6 +438,11 @@ pub(crate) struct State {
     pub seat_state: SeatState<Self>,
     pub seat: Seat<Self>,
     pub output: Output,
+    pub displays: Vec<DisplaySlot>,
+    pub active_display: usize,
+    pub outputs_dirty: bool,
+    pub outputs_force_probe: bool,
+    pub display_toast: Option<(String, Instant)>,
 
     pub windows: Vec<Window3D>,
     pub layers: Vec<Layer3D>,
@@ -213,8 +476,14 @@ pub(crate) struct State {
     pub running: bool,
     pub start_time: Instant,
     pub ring_menu: RingMenu,
+    pub radial_menu: RadialMenu,
     pub overview_open: bool,
-    ring_slider_drag: Option<usize>,
+    ring_slider_drag: Option<RingSliderKind>,
+    radial_slider_drag: Option<usize>,
+    pub bind_capture: Option<Action>,
+    panel_local: Vec3,
+    panel_vel: Vec3,
+    panel_latched: bool,
     pub dnd_icon: Option<WlSurface>,
     pub dnd_icon_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
     pub dnd_icon_origin: (f64, f64),
@@ -232,8 +501,7 @@ impl State {
         socket_name: String,
         config: Config,
         mut backend: ActiveBackend,
-        mode: Mode,
-        refresh_hz: u32,
+        display_inits: Vec<DisplayInit>,
     ) -> Self {
         let compositor_state = CompositorState::new::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
@@ -271,22 +539,91 @@ impl State {
         }
         seat.add_pointer();
 
-        let output = Output::new(
-            "3dwm-out".to_string(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "dimwm".into(),
-                model: "Virtual".into(),
-                serial_number: "0001".into(),
-            },
-        );
-        let _global = output.create_global::<Self>(dh);
-        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
-        output.set_preferred(mode);
-
-        let init_x = mode.size.w as f64 * 0.5;
-        let init_y = mode.size.h as f64 * 0.5;
+        let mut displays: Vec<DisplaySlot> = Vec::new();
+        let mut offset_x = 0;
+        let inits = if display_inits.is_empty() {
+            let mode = Mode {
+                size: (1280, 720).into(),
+                refresh: 60000,
+            };
+            vec![DisplayInit {
+                id: "winit".to_string(),
+                mode,
+                mode_info: DisplayModeInfo {
+                    w: mode.size.w,
+                    h: mode.size.h,
+                    refresh: 60,
+                },
+                refresh_hz: 60,
+                available_modes: vec![DisplayModeInfo {
+                    w: mode.size.w,
+                    h: mode.size.h,
+                    refresh: 60,
+                }],
+            }]
+        } else {
+            display_inits
+        };
+        for (idx, init) in inits.into_iter().enumerate() {
+            let mode = init.mode;
+            let output = Output::new(
+                if idx == 0 {
+                    "3dwm-out".to_string()
+                } else {
+                    format!("3dwm-out-{}", init.id)
+                },
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "dimwm".into(),
+                    model: init.id.clone(),
+                    serial_number: format!("{idx:04}"),
+                },
+            );
+            let global = output.create_global::<Self>(dh);
+            output.change_current_state(
+                Some(mode),
+                None,
+                None,
+                Some((offset_x, 0).into()),
+            );
+            output.set_preferred(mode);
+            offset_x += mode.size.w;
+            displays.push(DisplaySlot {
+                id: init.id,
+                output,
+                global,
+                mode,
+                mode_info: init.mode_info,
+                refresh_hz: init.refresh_hz,
+                available_modes: init.available_modes,
+                camera: CameraState::default(),
+            });
+        }
+        let output = if let Some(slot) = displays.first() {
+            slot.output.clone()
+        } else {
+            let fallback = Output::new(
+                "3dwm-out".to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "dimwm".into(),
+                    model: "Virtual".into(),
+                    serial_number: "0000".into(),
+                },
+            );
+            fallback.create_global::<Self>(dh);
+            fallback
+        };
+        let refresh_hz = displays.first().map(|d| d.refresh_hz).unwrap_or(60);
+        let first_size = displays
+            .first()
+            .map(|d| d.mode.size)
+            .unwrap_or_else(|| (1280, 720).into());
+        let init_x = first_size.w as f64 * 0.5;
+        let init_y = first_size.h as f64 * 0.5;
+        let audio_server = config.audio_server;
 
         Self {
             display_handle: dh.clone(),
@@ -317,6 +654,11 @@ impl State {
             seat_state,
             seat,
             output,
+            displays,
+            active_display: 0,
+            outputs_dirty: false,
+            outputs_force_probe: false,
+            display_toast: None,
             windows: Vec::new(),
             layers: Vec::new(),
             popups: Vec::new(),
@@ -346,9 +688,15 @@ impl State {
             last_winit_pos: None,
             running: true,
             start_time: Instant::now(),
-            ring_menu: RingMenu::new(),
+            ring_menu: RingMenu::new(audio_server),
+            radial_menu: RadialMenu::new(audio_server),
             overview_open: false,
             ring_slider_drag: None,
+            radial_slider_drag: None,
+            bind_capture: None,
+            panel_local: Vec3::ZERO,
+            panel_vel: Vec3::ZERO,
+            panel_latched: false,
             dnd_icon: None,
             dnd_icon_cache: None,
             dnd_icon_origin: (0.0, 0.0),
@@ -358,6 +706,390 @@ impl State {
             dnd_icon_angle: 0.0,
             dnd_icon_ang_vel: 0.0,
             dnd_icon_physics_ready: false,
+        }
+    }
+
+    fn load_active_camera_from_slot(&mut self) {
+        let Some(slot) = self.displays.get(self.active_display) else {
+            return;
+        };
+        let cam = slot.camera;
+        self.cam_pos = cam.cam_pos;
+        self.target_pos = cam.target_pos;
+        self.cam_yaw = cam.cam_yaw;
+        self.cam_pitch = cam.cam_pitch;
+        self.cam_dist = cam.cam_dist;
+        self.target_yaw = cam.target_yaw;
+        self.target_pitch = cam.target_pitch;
+        self.target_dist = cam.target_dist;
+    }
+
+    fn after_display_refresh(&mut self, reload_camera: bool) {
+        if let Some(slot) = self.displays.get(self.active_display) {
+            self.refresh_hz = slot.refresh_hz;
+            if reload_camera {
+                let cam = slot.camera;
+                self.cam_pos = cam.cam_pos;
+                self.target_pos = cam.target_pos;
+                self.cam_yaw = cam.cam_yaw;
+                self.cam_pitch = cam.cam_pitch;
+                self.cam_dist = cam.cam_dist;
+                self.target_yaw = cam.target_yaw;
+                self.target_pitch = cam.target_pitch;
+                self.target_dist = cam.target_dist;
+            }
+        }
+        if let Some(first) = self.displays.first() {
+            self.output = first.output.clone();
+        }
+        if let Some(slot) = self.displays.get(self.active_display) {
+            let size = slot.mode.size;
+            if size.w > 0 && size.h > 0 {
+                self.cursor_pos.0 = self.cursor_pos.0.clamp(0.0, (size.w - 1) as f64);
+                self.cursor_pos.1 = self.cursor_pos.1.clamp(0.0, (size.h - 1) as f64);
+            }
+        }
+        if let ActiveBackend::Tty {
+            active_display, ..
+        } = &mut self.backend
+        {
+            *active_display = self
+                .active_display
+                .min(self.displays.len().saturating_sub(1));
+        }
+    }
+
+    /// Re-enumerates DRM connectors, adding/removing hot-plugged displays and
+    /// applying per-output mode/color-depth config. Returns true when the
+    /// active display had to change (e.g. it was unplugged).
+    fn refresh_displays_inner(&mut self, force_probe: bool) -> bool {
+        let Self {
+            backend,
+            displays,
+            display_handle,
+            config,
+            output,
+            active_display,
+            ..
+        } = self;
+        let ActiveBackend::Tty {
+            displays: tty,
+            active_display: backend_active,
+            drm,
+            renderer,
+            gbm,
+            ..
+        } = backend
+        else {
+            return false;
+        };
+        let active_id = displays.get(*active_display).map(|d| d.id.clone());
+        let res = match drm.resource_handles() {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("[dimwm] failed to read DRM resources: {err}");
+                return false;
+            }
+        };
+        let all_crtcs: Vec<crtc::Handle> = res.crtcs().to_vec();
+        let connector_handles: Vec<connector::Handle> = res.connectors().to_vec();
+
+        struct Desired {
+            id: String,
+            handle: connector::Handle,
+            drm_mode: DrmMode,
+            mode: Mode,
+            mode_info: DisplayModeInfo,
+            refresh_hz: u32,
+            available_modes: Vec<DisplayModeInfo>,
+            possible_crtcs: Vec<crtc::Handle>,
+            depth: u32,
+        }
+        let mut desired: Vec<Desired> = Vec::new();
+        for handle in connector_handles {
+            let Ok(conn) = drm.get_connector(handle, force_probe) else {
+                continue;
+            };
+            if conn.state() != connector::State::Connected || conn.modes().is_empty() {
+                continue;
+            }
+            let id = conn.to_string();
+            let out_cfg = config.outputs.get(&id).cloned().unwrap_or_default();
+            let Some(drm_mode) = choose_drm_mode(&conn, &out_cfg, config.fps) else {
+                continue;
+            };
+            let mode = Mode::from(drm_mode);
+            let size = mode.size;
+            let mode_info = DisplayModeInfo {
+                w: size.w,
+                h: size.h,
+                refresh: drm_mode.vrefresh(),
+            };
+            let possible_crtcs = conn
+                .encoders()
+                .iter()
+                .filter_map(|&e| drm.get_encoder(e).ok())
+                .flat_map(|enc| res.filter_crtcs(enc.possible_crtcs()))
+                .collect::<Vec<_>>();
+            let available_modes = collect_available_modes(&conn);
+            let depth = out_cfg.color_depth;
+            desired.push(Desired {
+                id,
+                handle,
+                drm_mode,
+                mode,
+                mode_info,
+                refresh_hz: drm_mode.vrefresh().max(60),
+                available_modes,
+                possible_crtcs,
+                depth,
+            });
+        }
+
+        let drm_fd = drm.device_fd().clone();
+        for d in desired.iter() {
+            if d.depth > 0 {
+                match set_connector_max_bpc(&drm_fd, d.handle, d.depth) {
+                    Ok(effective) => {
+                        if effective != d.depth {
+                            eprintln!(
+                                "[dimwm] connector {}: requested color depth {} clamped to {} bpc by driver",
+                                d.id, d.depth, effective
+                            );
+                        }
+                    }
+                    Err(err) => eprintln!(
+                        "[dimwm] connector {}: could not set color depth {} ({}); leaving driver default",
+                        d.id, d.depth, err
+                    ),
+                }
+            }
+        }
+
+        let mut old_tty: HashMap<String, TtyDisplaySurface> = tty
+            .drain(..)
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        let mut old_slots: HashMap<String, DisplaySlot> = displays
+            .drain(..)
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let mut new_tty: Vec<TtyDisplaySurface> = Vec::new();
+        let mut new_slots: Vec<DisplaySlot> = Vec::new();
+        let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+
+        for d in desired {
+            let mut existing = old_tty.remove(&d.id);
+            let existing_mode_same = existing.is_some()
+                && old_slots
+                    .get(&d.id)
+                    .is_some_and(|s| s.mode_info == d.mode_info);
+            let surface = if let Some(old_crtc) = existing.as_ref().map(|old| old.crtc) {
+                if existing_mode_same {
+                    used_crtcs.insert(old_crtc);
+                    existing.take()
+                } else {
+                    drop(existing.take());
+                    match create_tty_surface(
+                        drm,
+                        gbm,
+                        renderer,
+                        d.id.clone(),
+                        old_crtc,
+                        d.handle,
+                        d.drm_mode,
+                    ) {
+                        Ok(s) => {
+                            used_crtcs.insert(old_crtc);
+                            Some(s)
+                        }
+                        Err(err) => {
+                            eprintln!("[dimwm] connector {}: could not set mode: {err}", d.id);
+                            None
+                        }
+                    }
+                }
+            } else {
+                let crtc = d
+                    .possible_crtcs
+                    .iter()
+                    .copied()
+                    .find(|c| !used_crtcs.contains(c))
+                    .or_else(|| all_crtcs.iter().copied().find(|c| !used_crtcs.contains(c)));
+                match crtc {
+                    Some(crtc) => match create_tty_surface(
+                        drm,
+                        gbm,
+                        renderer,
+                        d.id.clone(),
+                        crtc,
+                        d.handle,
+                        d.drm_mode,
+                    ) {
+                        Ok(s) => {
+                            used_crtcs.insert(crtc);
+                            Some(s)
+                        }
+                        Err(err) => {
+                            eprintln!("[dimwm] connector {}: could not create surface: {err}", d.id);
+                            None
+                        }
+                    },
+                    None => {
+                        eprintln!("[dimwm] connector {}: no free CRTC, skipping", d.id);
+                        None
+                    }
+                }
+            };
+            let Some(mut surface) = surface else {
+                continue;
+            };
+            surface.id = d.id.clone();
+            let mut slot = match old_slots.remove(&d.id) {
+                Some(mut slot) => {
+                    slot.mode = d.mode;
+                    slot.mode_info = d.mode_info;
+                    slot.refresh_hz = d.refresh_hz;
+                    slot.available_modes = d.available_modes;
+                    slot
+                }
+                None => {
+                    let idx = new_slots.len();
+                    let output = Output::new(
+                        format!("3dwm-{}", d.id),
+                        PhysicalProperties {
+                            size: (0, 0).into(),
+                            subpixel: Subpixel::Unknown,
+                            make: "dimwm".into(),
+                            model: d.id.clone(),
+                            serial_number: format!("{idx:04}"),
+                        },
+                    );
+                    let global = output.create_global::<Self>(&*display_handle);
+                    output.set_preferred(d.mode);
+                    DisplaySlot {
+                        id: d.id.clone(),
+                        output,
+                        global,
+                        mode: d.mode,
+                        mode_info: d.mode_info,
+                        refresh_hz: d.refresh_hz,
+                        available_modes: d.available_modes,
+                        camera: CameraState::default(),
+                    }
+                }
+            };
+            // Keep mode/output in sync for slots that existed before.
+            slot.mode = d.mode;
+            slot.mode_info = d.mode_info;
+            slot.refresh_hz = d.refresh_hz;
+            if surface.size != slot.mode.size {
+                surface.size = slot.mode.size;
+            }
+            new_tty.push(surface);
+            new_slots.push(slot);
+        }
+
+        // Drop surfaces for unplugged connectors.
+        drop(old_tty);
+        // Remove Wayland output globals for displays that went away.
+        for (_, slot) in old_slots.drain() {
+            display_handle.remove_global::<Self>(slot.global);
+        }
+
+        // Recompute output layout and apply mode changes.
+        let mut offset_x = 0;
+        for slot in new_slots.iter_mut() {
+            slot.output.change_current_state(
+                Some(slot.mode),
+                None,
+                None,
+                Some((offset_x, 0).into()),
+            );
+            slot.output.set_preferred(slot.mode);
+            offset_x += slot.mode.size.w.max(1);
+        }
+        if let Some(first) = new_slots.first() {
+            *output = first.output.clone();
+        }
+
+        let new_active = active_id
+            .as_ref()
+            .and_then(|id| new_slots.iter().position(|s| &s.id == id))
+            .unwrap_or_else(|| {
+                (*active_display).min(new_slots.len().saturating_sub(1))
+            });
+        *active_display = new_active;
+        *backend_active = new_active;
+        let active_changed = active_id.as_deref() != new_slots.get(new_active).map(|s| s.id.as_str());
+        *tty = new_tty;
+        *displays = new_slots;
+        active_changed
+    }
+
+    pub fn refresh_displays(&mut self, force_probe: bool) {
+        let reload_camera = self.refresh_displays_inner(force_probe);
+        self.after_display_refresh(reload_camera);
+    }
+
+    pub fn save_active_camera_to_slot(&mut self) {
+        if let Some(slot) = self.displays.get_mut(self.active_display) {
+            slot.camera = CameraState {
+                cam_pos: self.cam_pos,
+                target_pos: self.target_pos,
+                cam_yaw: self.cam_yaw,
+                cam_pitch: self.cam_pitch,
+                cam_dist: self.cam_dist,
+                target_yaw: self.target_yaw,
+                target_pitch: self.target_pitch,
+                target_dist: self.target_dist,
+            };
+        }
+    }
+
+    pub fn switch_display(&mut self, delta: isize) {
+        if self.displays.len() < 2 {
+            return;
+        }
+        let len = self.displays.len() as isize;
+        let next = (self.active_display as isize + delta).rem_euclid(len) as usize;
+        self.switch_display_to(next);
+        if self.ring_menu.open {
+            self.ring_menu.close();
+        }
+        if self.radial_menu.open {
+            self.radial_menu.close();
+        }
+        self.radial_slider_drag = None;
+    }
+
+    fn switch_display_to(&mut self, idx: usize) {
+        if idx >= self.displays.len() || idx == self.active_display {
+            return;
+        }
+        self.save_active_camera_to_slot();
+        self.active_display = idx;
+        self.load_active_camera_from_slot();
+        self.refresh_hz = self.displays[idx].refresh_hz;
+        self.backend.set_active_display(idx);
+        let sz = self.displays[idx].mode.size;
+        // Keep the pointer where it was on screen instead of teleporting
+        // it to the center when switching displays; only clamp to bounds.
+        if sz.w > 0 && sz.h > 0 {
+            self.cursor_pos.0 = self.cursor_pos.0.clamp(0.0, (sz.w - 1) as f64);
+            self.cursor_pos.1 = self.cursor_pos.1.clamp(0.0, (sz.h - 1) as f64);
+        }
+        self.last_winit_pos = None;
+        let id = self.displays[idx].id.clone();
+        self.display_toast = Some((
+            format!("{}/{}  {}", idx + 1, self.displays.len(), id),
+            Instant::now(),
+        ));
+    }
+
+    pub fn enter_all_outputs(&self, surface: &WlSurface) {
+        for d in &self.displays {
+            d.output.enter(surface);
         }
     }
 
@@ -521,15 +1253,15 @@ impl State {
             self.cam_pos,
             self.cam_yaw,
             self.cam_pitch,
+            self.cam_dist,
             self.backend.is_tty(),
         )
     }
 
-    /// World-space direction of the ray from the camera through the cursor.
-    fn cursor_ray_dir(&self) -> Vec3 {
+    fn cursor_ray(&self) -> Option<(Vec3, Vec3)> {
         let size = self.backend.size();
         if size.w <= 0 || size.h <= 0 {
-            return self.cam_forward();
+            return None;
         }
         let ndc_x = (2.0 * self.cursor_pos.0 as f32 / size.w as f32) - 1.0;
         let ndc_y = self.y_sign() * ((2.0 * self.cursor_pos.1 as f32 / size.h as f32) - 1.0);
@@ -537,16 +1269,198 @@ impl State {
         let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
         let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
         if near_h.w.abs() < 1e-6 || far_h.w.abs() < 1e-6 {
-            return self.cam_forward();
+            return None;
         }
         let near = near_h.truncate() / near_h.w;
         let far = far_h.truncate() / far_h.w;
         let dir = (far - near).normalize_or_zero();
         if dir.length_squared() > 0.001 {
-            dir
+            Some((near, dir))
         } else {
-            self.cam_forward()
+            None
         }
+    }
+
+    /// World-space direction of the ray from the camera through the cursor.
+    fn cursor_ray_dir(&self) -> Vec3 {
+        self.cursor_ray()
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| self.cam_forward())
+    }
+
+    fn panel_half_extents(&self) -> (f32, f32) {
+        let win = self.backend.size();
+        let aspect = win.w.max(1) as f32 / win.h.max(1) as f32;
+        let dist = 0.95_f32;
+        let view_h = 2.0 * dist * (FOV_Y_DEG * 0.5).to_radians().tan();
+        let view_w = view_h * aspect;
+        (view_w, view_h)
+    }
+
+    pub fn panel_style_snapshot(&self) -> PanelStyle {
+        PanelStyle {
+            side: self.config.panel_side,
+            width_mode: self.config.panel_width_mode,
+            width: self.config.panel_width,
+            height: self.config.panel_height,
+            opacity: self.config.panel_opacity,
+            accent: self.config.panel_accent,
+            bg: self.config.panel_bg,
+            elements: self.config.panel_elements.clone(),
+            audio_server: self.config.audio_server,
+        }
+    }
+
+    pub fn panel_overlay_visible(&self) -> bool {
+        self.ring_menu.open
+            && !(matches!(self.config.panel_side, config::PanelSide::Center)
+                && self.ring_menu.mode == ring::PanelMode::Panel)
+    }
+
+    pub fn panel_bind_rows_snapshot(&self) -> Vec<ring::BindRowView> {
+        self.config
+            .binds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let id = config::action_config_text(&b.action);
+                let mut label = id.replace('_', " ");
+                if label.len() > 26 {
+                    label.truncate(25);
+                }
+                ring::BindRowView {
+                    id,
+                    label: format!("{:02} {}", i + 1, label),
+                    keys: config::bind_keys_label(b, self.config.main_mod),
+                }
+            })
+            .collect()
+    }
+
+    pub fn display_rows_snapshot(&self) -> Vec<ring::DisplayRowView> {
+        self.displays
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let out_cfg = self.config.outputs.get(&slot.id).cloned().unwrap_or_default();
+                let depth_label = if out_cfg.color_depth == 0 {
+                    "AUTO (RESTART)".to_string()
+                } else {
+                    format!("{}-BIT", out_cfg.color_depth)
+                };
+                ring::DisplayRowView {
+                    id: slot.id.clone(),
+                    active: idx == self.active_display,
+                    mode_label: slot.mode_info.label(),
+                    depth_label,
+                    mode_count: slot.available_modes.len(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn step_panel(&mut self, dt: f32) {
+        if !self.ring_menu.open {
+            self.panel_latched = false;
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.033);
+        let win = self.backend.size();
+        let (pw, ph) = self
+            .ring_menu
+            .view
+            .as_ref()
+            .map(|v| (v.panel_w as f32, v.panel_h as f32))
+            .unwrap_or((self.config.panel_width as f32, 100.0));
+        let (view_w, view_h) = self.panel_half_extents();
+        let wpp = view_h / win.h.max(1) as f32;
+        let pw_w = pw * wpp;
+        let ph_w = ph * wpp;
+        let margin = 18.0 * wpp;
+        let side = self.config.panel_side;
+        let whole = self.config.panel_width_mode == config::PanelWidthMode::WholeScreen;
+        let margin_x = if whole && matches!(side, config::PanelSide::Top | config::PanelSide::Bottom) {
+            0.0
+        } else {
+            margin
+        };
+        let margin_y = if whole && matches!(side, config::PanelSide::Left | config::PanelSide::Right) {
+            0.0
+        } else {
+            margin
+        };
+        let target = match side {
+            config::PanelSide::Top => Vec3::new(0.0, view_h * 0.5 - margin_y - ph_w * 0.5, 0.0),
+            config::PanelSide::Bottom => Vec3::new(0.0, -view_h * 0.5 + margin_y + ph_w * 0.5, 0.0),
+            config::PanelSide::Left => Vec3::new(-view_w * 0.5 + margin_x + pw_w * 0.5, 0.0, 0.0),
+            config::PanelSide::Right => Vec3::new(view_w * 0.5 - margin_x - pw_w * 0.5, 0.0, 0.0),
+            config::PanelSide::Center => Vec3::ZERO,
+        };
+        if !self.panel_latched {
+            self.panel_latched = true;
+            let outside = match side {
+                config::PanelSide::Top => Vec3::new(0.0, view_h * 0.65, 0.0),
+                config::PanelSide::Bottom => Vec3::new(0.0, -view_h * 0.65, 0.0),
+                config::PanelSide::Left => Vec3::new(-view_w * 0.65, 0.0, 0.0),
+                config::PanelSide::Right => Vec3::new(view_w * 0.65, 0.0, 0.0),
+                config::PanelSide::Center => Vec3::ZERO,
+            };
+            self.panel_local = target + outside;
+            self.panel_vel = Vec3::ZERO;
+            return;
+        }
+        if dt <= 0.0 {
+            return;
+        }
+        let k = 150.0_f32;
+        let damp = 12.0_f32;
+        let acc = (target - self.panel_local) * k - self.panel_vel * damp;
+        self.panel_vel += acc * dt;
+        self.panel_local += self.panel_vel * dt;
+    }
+
+    pub fn panel_model(&self, view: &ring::PanelView) -> Mat4 {
+        let win = self.backend.size();
+        let (view_w, view_h) = self.panel_half_extents();
+        let wpp = view_h / win.h.max(1) as f32;
+        let cam_rot =
+            Quat::from_rotation_y(-self.cam_yaw) * Quat::from_rotation_x(self.cam_pitch);
+        let fwd = self.cam_forward();
+        let t = self.start_time.elapsed().as_secs_f32();
+        let bob = Vec3::new(
+            (t * 0.9).sin() * view_w * 0.006,
+            (t * 1.25).cos() * view_h * 0.009,
+            0.0,
+        );
+        let local_rot = Quat::from_rotation_y((t * 0.75).sin() * 0.045)
+            * Quat::from_rotation_x((t * 1.05).cos() * 0.032)
+            * Quat::from_rotation_z((t * 0.6).sin() * 0.016);
+        let offset = self.panel_local + bob;
+        let center = self.cam_pos + fwd * 0.95 + cam_rot * offset;
+        let rot = cam_rot * local_rot;
+        let w_world = view.panel_w as f32 * wpp;
+        let h_world = view.panel_h as f32 * wpp;
+        let scale = Vec3::new(
+            w_world / (2.0 * QUAD_HALF_W),
+            h_world / (2.0 * QUAD_HALF_H),
+            1.0,
+        );
+        Mat4::from_scale_rotation_translation(scale, rot, center)
+    }
+
+    pub fn panel_local_cursor(&self) -> Option<(f32, f32)> {
+        let view = self.ring_menu.view.as_ref()?;
+        let (ro, rd) = self.cursor_ray()?;
+        let model = self.panel_model(view);
+        let inv = model.inverse();
+        raycast_quad(
+            ro,
+            rd,
+            inv,
+            (view.panel_w as f64, view.panel_h as f64),
+            (0.0, 0.0),
+        )
+        .map(|(_, (u, v), _)| (u as f32, v as f32))
     }
 
     fn current_mod_mask(&self) -> ModMask {
@@ -626,7 +1540,7 @@ impl State {
             return;
         }
         let fwd = self.cam_forward();
-        let cam_pos = self.cam_pos;
+        let cam_pos = camera_eye(self.cam_pos, self.cam_yaw, self.cam_pitch, self.cam_dist);
         let yaw = self.cam_yaw;
         let pitch = self.cam_pitch;
         let aspect = size.w as f32 / size.h as f32;
@@ -668,6 +1582,8 @@ impl State {
         if open {
             self.ring_menu.close();
             self.ring_slider_drag = None;
+            self.radial_menu.close();
+            self.radial_slider_drag = None;
             self.refresh_overview_layout();
             // Stagger the flight out (and, reversed, back in).
             let mut ord = 0usize;
@@ -837,7 +1753,7 @@ impl State {
         let current_visible = self
             .windows
             .get(self.focused_idx)
-            .map(|w| !w.closing && w.surface.alive() && w.is_visible(vp, self.cam_dist, elapsed))
+            .map(|w| !w.closing && w.surface.alive() && w.is_visible(vp, elapsed))
             .unwrap_or(false);
 
         if current_visible {
@@ -849,10 +1765,10 @@ impl State {
             if win.closing || !win.surface.alive() {
                 continue;
             }
-            if !win.is_visible(vp, self.cam_dist, elapsed) {
+            if !win.is_visible(vp, elapsed) {
                 continue;
             }
-            if let Some(dist_sq) = win.screen_center_dist_sq(vp, self.cam_dist, elapsed) {
+            if let Some(dist_sq) = win.screen_center_dist_sq(vp, elapsed) {
                 if best.map_or(true, |(_, best_d)| dist_sq < best_d) {
                     best = Some((i, dist_sq));
                 }
@@ -1096,6 +2012,10 @@ impl State {
             Action::RegionScreenshot => {
                 self.set_overview(false);
                 self.ring_menu.close();
+                if self.radial_menu.open {
+                    self.radial_menu.close();
+                }
+                self.radial_slider_drag = None;
                 if self.region_screenshot_active {
                     // Pressing the bind again toggles selection off.
                     self.cancel_region_screenshot();
@@ -1172,6 +2092,13 @@ impl State {
                         if shader_changed {
                             self.shader_dirty = true;
                         }
+                        if self.config.outputs != old_config.outputs {
+                            self.outputs_dirty = true;
+                        }
+                        if self.config.audio_server != old_config.audio_server {
+                            self.ring_menu.set_audio_server(self.config.audio_server);
+                            self.radial_menu.set_audio_server(self.config.audio_server);
+                        }
                         self.sync_grab_state();
                     }
                     Err(err) => {
@@ -1203,9 +2130,24 @@ impl State {
                     self.cancel_region_screenshot();
                 }
                 self.ring_slider_drag = None;
-                self.ring_menu.toggle();
-                if self.ring_menu.open {
-                    self.set_overview(false);
+                self.radial_slider_drag = None;
+                self.bind_capture = None;
+                if matches!(self.config.panel_side, config::PanelSide::Center) {
+                    if self.ring_menu.open {
+                        self.ring_menu.close();
+                    }
+                    self.radial_menu.toggle();
+                    if self.radial_menu.open {
+                        self.set_overview(false);
+                    }
+                } else {
+                    if self.radial_menu.open {
+                        self.radial_menu.close();
+                    }
+                    self.ring_menu.toggle();
+                    if self.ring_menu.open {
+                        self.set_overview(false);
+                    }
                 }
             }
             Action::Overview => {
@@ -1214,9 +2156,25 @@ impl State {
                 }
                 self.toggle_overview();
             }
-            Action::VolumeUp => ring::step_audio(&self.socket_name, 5),
-            Action::VolumeDown => ring::step_audio(&self.socket_name, -5),
-            Action::VolumeMute => ring::trigger_audio_toggle(&self.socket_name),
+            Action::SettingsMenu => {
+                if self.region_screenshot_active {
+                    self.cancel_region_screenshot();
+                }
+                self.ring_slider_drag = None;
+                self.radial_slider_drag = None;
+                if self.radial_menu.open {
+                    self.radial_menu.close();
+                }
+                self.bind_capture = None;
+                self.ring_menu.toggle_settings();
+            }
+            Action::DisplayNext => self.switch_display(1),
+            Action::DisplayPrev => self.switch_display(-1),
+            Action::VolumeUp => ring::step_audio(&self.socket_name, 5, self.config.audio_server),
+            Action::VolumeDown => ring::step_audio(&self.socket_name, -5, self.config.audio_server),
+            Action::VolumeMute => {
+                ring::trigger_audio_toggle(&self.socket_name, self.config.audio_server)
+            }
             Action::BrightnessUp => ring::step_brightness(&self.socket_name, 5),
             Action::BrightnessDown => ring::step_brightness(&self.socket_name, -5),
             Action::MoveWindowLeft => {
@@ -1283,10 +2241,11 @@ impl State {
         let ray_orig = near_h.truncate() / near_h.w;
         let far = far_h.truncate() / far_h.w;
         let ray_dir = (far - ray_orig).normalize();
+        let eye = camera_eye(self.cam_pos, self.cam_yaw, self.cam_pitch, self.cam_dist);
 
         for (i, layer) in self.layers.iter().enumerate().rev() {
             let inv_model = layer
-                .model_matrix(self.cam_pos, self.cam_yaw, self.cam_pitch, i)
+                .model_matrix(eye, self.cam_yaw, self.cam_pitch, i)
                 .inverse();
             if let Some((_, coords, _)) = raycast_quad(
                 ray_orig,
@@ -1314,10 +2273,9 @@ impl State {
                 &self.windows,
                 &self.layers,
                 self.focused_idx,
-                self.cam_pos,
+                eye,
                 self.cam_yaw,
                 self.cam_pitch,
-                self.cam_dist,
                 elapsed,
             ) else {
                 continue;
@@ -1345,8 +2303,7 @@ impl State {
             if win.closing {
                 continue;
             }
-            let is_focused = i == self.focused_idx;
-            let inv_model = win.model_matrix(self.cam_dist, elapsed).inverse();
+            let inv_model = win.model_matrix(elapsed).inverse();
             if let Some((t, coords, norm)) = raycast_quad(
                 ray_orig,
                 ray_dir,
@@ -1354,9 +2311,12 @@ impl State {
                 win.tex_logical_size,
                 win.tex_origin,
             ) {
-                let bias = if is_focused { -0.02 } else { 0.0 };
-                if best_hit.map_or(true, |(best_t, _, _, _)| t + bias < best_t) {
-                    best_hit = Some((t + bias, i, coords, norm));
+                // Pick the window actually drawn closest along the ray. The
+                // focused window is already pulled forward by its focus
+                // animation; an extra depth bias here would let clicks pass
+                // through a window visible in front of it.
+                if best_hit.map_or(true, |(best_t, _, _, _)| t < best_t) {
+                    best_hit = Some((t, i, coords, norm));
                 }
             }
         }
@@ -1374,6 +2334,68 @@ impl State {
         }
 
         None
+    }
+
+    /// Place a new window beside existing ones instead of exactly on top of
+    /// them. Spawning every client at the same point left the focused window
+    /// covering all older windows (and collisions only separated them along
+    /// the view axis), so clicks could only ever reach one window.
+    fn spawn_offset(
+        &self,
+        new_half_w: f32,
+        new_half_h: f32,
+        right: Vec3,
+        up: Vec3,
+    ) -> Vec3 {
+        let step_x = (new_half_w * 0.9).max(0.05);
+        let step_y = (new_half_h * 0.9).max(0.05);
+        let anchor = self.target_pos
+            + dir_from_yaw_pitch(self.target_yaw, self.target_pitch) * self.config.spawn_dist;
+
+        let mut candidates: Vec<(i32, i32)> = vec![(0, 0)];
+        for ring in 1..=5 {
+            for &(gx, gy) in &[
+                (1, 0),
+                (0, 1),
+                (-1, 0),
+                (0, -1),
+                (1, 1),
+                (-1, 1),
+                (-1, -1),
+                (1, -1),
+            ] {
+                candidates.push((gx * ring, gy * ring));
+            }
+        }
+
+        for (gx, gy) in candidates {
+            let offset = right * (gx as f32 * step_x) + up * (gy as f32 * step_y);
+            let pos = anchor + offset;
+            let clear = self.windows.iter().all(|w| {
+                if w.closing || !w.surface.alive() {
+                    return true;
+                }
+                let rel = w.pos - pos;
+                let dx = rel.dot(right).abs();
+                let dy = rel.dot(up).abs();
+                let r = w.orientation;
+                let ax = [r * Vec3::X, r * Vec3::Y, r * Vec3::Z];
+                let ex = (w.target_scale.0 * QUAD_HALF_W).max(0.08);
+                let ey = (w.target_scale.1 * QUAD_HALF_H).max(0.06);
+                let ez = 0.09_f32;
+                let ehx = ax[0].dot(right).abs() * ex
+                    + ax[1].dot(right).abs() * ey
+                    + ax[2].dot(right).abs() * ez;
+                let ehy = ax[0].dot(up).abs() * ex
+                    + ax[1].dot(up).abs() * ey
+                    + ax[2].dot(up).abs() * ez;
+                dx >= 0.42 * (new_half_w + ehx) || dy >= 0.42 * (new_half_h + ehy)
+            });
+            if clear {
+                return offset;
+            }
+        }
+        Vec3::ZERO
     }
 
     fn resolve_manipulated_window(&mut self) -> Option<usize> {
@@ -1589,12 +2611,175 @@ impl State {
         self.update_focus();
     }
 
-    fn update_ring_slider_drag(&mut self) {
-        let Some(idx) = self.ring_slider_drag else { return };
+    fn update_radial_slider_drag(&mut self) {
+        let Some(idx) = self.radial_slider_drag else { return };
         let win_size = self.backend.size();
         let cursor = self.cursor_pos;
-        if let Some(frac) = self.ring_menu.slider_fraction_at(idx, cursor, win_size) {
-            self.ring_menu.preview_slider(idx, frac);
+        if let Some(frac) = self.radial_menu.slider_fraction_at(idx, cursor, win_size) {
+            self.radial_menu.preview_slider(idx, frac);
+        }
+    }
+
+    fn handle_radial_button(&mut self, code: u32, state: ButtonState) {
+        if state == ButtonState::Pressed {
+            self.swallowed_buttons.insert(code);
+            self.radial_slider_drag = None;
+            let left = code == 0x110;
+            let right = code == 0x111;
+            let middle = code == 0x112;
+            let win_size = self.backend.size();
+            let hit = if left || right || middle {
+                self.radial_menu.hit_test(self.cursor_pos, win_size)
+            } else {
+                None
+            };
+            if right {
+                if let Some(RadialHit::Ring1(idx)) = hit {
+                    if self.radial_menu.tray_service_for(idx).is_some() {
+                        self.radial_menu
+                            .send_tray_click(&RadialHit::Ring1(idx), true, self.cursor_pos);
+                        return;
+                    }
+                    if self.radial_menu.slider_kind(idx) == Some(ring::RingSliderKind::Audio) {
+                        ring::trigger_audio_toggle(&self.socket_name, self.config.audio_server);
+                        self.radial_menu.mark_dirty();
+                        return;
+                    }
+                }
+                if self.radial_menu.app_menu_open {
+                    self.radial_menu.set_app_menu_open(false);
+                } else {
+                    self.radial_menu.close();
+                }
+                return;
+            }
+            if !(left || middle) {
+                return;
+            }
+            let Some(hit) = hit else {
+                if self.radial_menu.app_menu_open {
+                    self.radial_menu.set_app_menu_open(false);
+                } else {
+                    self.radial_menu.close();
+                }
+                return;
+            };
+            match hit {
+                RadialHit::Center => {
+                    if left {
+                        self.radial_menu.toggle_app_menu();
+                    }
+                }
+                RadialHit::Ring1(idx) => {
+                    let kind = {
+                        let Some(view) = self.radial_menu.view.as_ref() else { return };
+                        let Some(entry) = view.ring1.get(idx) else { return };
+                        entry.kind.clone()
+                    };
+                    match kind {
+                        ring::Ring1Kind::Tray { .. } => {
+                            if left || right {
+                                self.radial_menu.send_tray_click(&hit, right, self.cursor_pos);
+                                if left {
+                                    self.radial_menu.close();
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Network => {
+                            if left {
+                                ring::trigger_network_editor(&self.socket_name);
+                                self.radial_menu.close();
+                            }
+                        }
+                        ring::Ring1Kind::Audio | ring::Ring1Kind::Brightness => {
+                            if left
+                                && self
+                                    .radial_menu
+                                    .slider_track_at(idx, self.cursor_pos, win_size)
+                            {
+                                if let Some(frac) = self
+                                    .radial_menu
+                                    .slider_fraction_at(idx, self.cursor_pos, win_size)
+                                {
+                                    self.radial_menu.preview_slider(idx, frac);
+                                    if self.radial_menu.slider_kind(idx).is_some() {
+                                        self.radial_slider_drag = Some(idx);
+                                    }
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Battery => {}
+                    }
+                }
+                RadialHit::Ring2(idx) => {
+                    let window_idx = self
+                        .radial_menu
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.ring2.get(idx))
+                        .map(|e| e.window_idx);
+                    if let Some(win_idx) = window_idx {
+                        if left {
+                            self.focus_window_index(win_idx);
+                            self.radial_menu.close();
+                        } else if middle {
+                            if let Some(win) = self.windows.get_mut(win_idx) {
+                                win.surface.send_close();
+                                win.start_closing();
+                            }
+                            self.update_focus();
+                            self.radial_menu.mark_dirty();
+                        }
+                    }
+                }
+                RadialHit::AppEntry(idx) => {
+                    if left {
+                        let app_index = self
+                            .radial_menu
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.app_entries.get(idx))
+                            .map(|e| e.app_index);
+                        if let Some(app_idx) = app_index {
+                            if let Some(entry) = self.radial_menu.apps.get(app_idx).cloned() {
+                                ring::launch_desktop(&entry, &self.socket_name);
+                            }
+                        }
+                        self.radial_menu.close();
+                    }
+                }
+                RadialHit::AppPrev => {
+                    if left {
+                        self.radial_menu.change_page(-1);
+                    }
+                }
+                RadialHit::AppNext => {
+                    if left {
+                        self.radial_menu.change_page(1);
+                    }
+                }
+                RadialHit::Panel => {
+                    if left && self.radial_menu.app_menu_open {
+                        self.radial_menu.set_app_menu_open(false);
+                    }
+                }
+            }
+        } else {
+            if code == 0x110 {
+                if let Some(idx) = self.radial_slider_drag.take() {
+                    self.radial_menu.commit_slider(idx, &self.socket_name);
+                }
+            }
+            self.swallowed_buttons.remove(&code);
+            self.held_buttons.remove(&code);
+        }
+    }
+
+    fn update_ring_slider_drag(&mut self) {
+        let Some(kind) = self.ring_slider_drag else { return };
+        if let Some(local) = self.panel_local_cursor() {
+            let frac = self.ring_menu.slider_fraction(kind, local);
+            self.ring_menu.preview_slider(kind, frac);
         }
     }
 
@@ -1605,28 +2790,23 @@ impl State {
             let left = code == 0x110;
             let right = code == 0x111;
             let middle = code == 0x112;
-            let win_size = self.backend.size();
+            let local = self.panel_local_cursor();
             let hit = if left || right || middle {
-                self.ring_menu.hit_test(self.cursor_pos, win_size)
+                local.and_then(|l| self.ring_menu.hit_test_local(l))
             } else {
                 None
             };
+
             if right {
-                if let Some(RingHit::Ring1(idx)) = hit {
-                    if self.ring_menu.tray_service_for(idx).is_some() {
-                        self.ring_menu.send_tray_click(&RingHit::Ring1(idx), true, self.cursor_pos);
-                        return;
+                match hit {
+                    Some(PanelHit::Tray(idx)) => {
+                        self.ring_menu.send_tray_click(idx, true, self.cursor_pos);
                     }
-                    if self.ring_menu.slider_kind(idx) == Some(ring::RingSliderKind::Audio) {
-                        ring::trigger_audio_toggle(&self.socket_name);
+                    Some(PanelHit::Audio) | Some(PanelHit::SliderAudio) => {
+                        ring::trigger_audio_toggle(&self.socket_name, self.config.audio_server);
                         self.ring_menu.mark_dirty();
-                        return;
                     }
-                }
-                if self.ring_menu.app_menu_open {
-                    self.ring_menu.set_app_menu_open(false);
-                } else {
-                    self.ring_menu.close();
+                    _ => self.ring_menu.close(),
                 }
                 return;
             }
@@ -1634,62 +2814,59 @@ impl State {
                 return;
             }
             let Some(hit) = hit else {
-                if self.ring_menu.app_menu_open {
-                    self.ring_menu.set_app_menu_open(false);
-                } else {
-                    self.ring_menu.close();
-                }
+                self.ring_menu.close();
                 return;
             };
             match hit {
-                RingHit::Center => {
+                PanelHit::Launcher => {
                     if left {
-                        self.ring_menu.toggle_app_menu();
+                        self.ring_menu.toggle_apps();
                     }
                 }
-                RingHit::Ring1(idx) => {
-                    let kind = {
-                        let Some(view) = self.ring_menu.view.as_ref() else { return };
-                        let Some(entry) = view.ring1.get(idx) else { return };
-                        entry.kind.clone()
-                    };
-                    match kind {
-                        ring::Ring1Kind::Tray { .. } => {
-                            if left || right {
-                                self.ring_menu.send_tray_click(&hit, right, self.cursor_pos);
-                                if left {
-                                    self.ring_menu.close();
-                                }
-                            }
-                        }
-                        ring::Ring1Kind::Network => {
-                            if left {
-                                ring::trigger_network_editor(&self.socket_name);
-                                self.ring_menu.close();
-                            }
-                        }
-                        ring::Ring1Kind::Audio | ring::Ring1Kind::Brightness => {
-                            if left {
-                                if let Some(frac) = self
-                                    .ring_menu
-                                    .slider_fraction_at(idx, self.cursor_pos, win_size)
-                                {
-                                    self.ring_menu.preview_slider(idx, frac);
-                                    if self.ring_menu.slider_kind(idx).is_some() {
-                                        self.ring_slider_drag = Some(idx);
-                                    }
-                                }
-                            }
-                        }
-                        ring::Ring1Kind::Battery => {}
+                PanelHit::Tray(idx) => {
+                    if left || middle {
+                        self.ring_menu.send_tray_click(idx, false, self.cursor_pos);
+                        self.ring_menu.close();
                     }
                 }
-                RingHit::Ring2(idx) => {
+                PanelHit::Network => {
+                    if left {
+                        ring::trigger_network_editor(&self.socket_name);
+                        self.ring_menu.close();
+                    }
+                }
+                PanelHit::Audio => {}
+                PanelHit::SliderAudio => {
+                    if left {
+                        if let Some(l) = local {
+                            let frac = self.ring_menu.slider_fraction(RingSliderKind::Audio, l);
+                            self.ring_menu.preview_slider(RingSliderKind::Audio, frac);
+                            self.ring_slider_drag = Some(RingSliderKind::Audio);
+                        }
+                    }
+                }
+                PanelHit::Brightness => {}
+                PanelHit::SliderBrightness => {
+                    if left {
+                        if let Some(l) = local {
+                            let frac = self.ring_menu.slider_fraction(RingSliderKind::Brightness, l);
+                            self.ring_menu.preview_slider(RingSliderKind::Brightness, frac);
+                            self.ring_slider_drag = Some(RingSliderKind::Brightness);
+                        }
+                    }
+                }
+                PanelHit::Battery => {}
+                PanelHit::Settings => {
+                    if left {
+                        self.ring_menu.open_settings();
+                    }
+                }
+                PanelHit::RunningApp(idx) => {
                     let window_idx = self
                         .ring_menu
                         .view
                         .as_ref()
-                        .and_then(|v| v.ring2.get(idx))
+                        .and_then(|v| v.running_apps.get(idx))
                         .map(|e| e.window_idx);
                     if let Some(win_idx) = window_idx {
                         if left {
@@ -1705,7 +2882,7 @@ impl State {
                         }
                     }
                 }
-                RingHit::AppEntry(idx) => {
+                PanelHit::AppEntry(idx) => {
                     if left {
                         let app_index = self
                             .ring_menu
@@ -1721,26 +2898,235 @@ impl State {
                         self.ring_menu.close();
                     }
                 }
-                RingHit::AppPrev => {
+                PanelHit::PagePrev => {
                     if left {
                         self.ring_menu.change_page(-1);
                     }
                 }
-                RingHit::AppNext => {
+                PanelHit::PageNext => {
                     if left {
                         self.ring_menu.change_page(1);
                     }
                 }
-                RingHit::Panel => {
-                    if left && self.ring_menu.app_menu_open {
-                        self.ring_menu.set_app_menu_open(false);
+                PanelHit::Back => {
+                    if left {
+                        self.ring_menu.back();
                     }
                 }
+                PanelHit::SettingsTab(tab) => {
+                    if left {
+                        self.ring_menu.set_settings_tab(tab);
+                    }
+                }
+                PanelHit::SetSide(side) => {
+                    if left {
+                        self.config.panel_side = side;
+                        if !matches!(side, config::PanelSide::Center) && self.radial_menu.open {
+                            self.radial_menu.close();
+                            self.radial_slider_drag = None;
+                        }
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::SetWidthMode(mode) => {
+                    if left {
+                        self.config.panel_width_mode = mode;
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::WidthDelta(d) => {
+                    if left {
+                        if matches!(
+                            self.config.panel_side,
+                            config::PanelSide::Left | config::PanelSide::Right
+                        ) {
+                            self.config.panel_height =
+                                (self.config.panel_height + d).clamp(120, 2500);
+                        } else {
+                            self.config.panel_width =
+                                (self.config.panel_width + d).clamp(300, 2500);
+                        }
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::OpacityDelta(d) => {
+                    if left {
+                        self.config.panel_opacity =
+                            (self.config.panel_opacity + d).clamp(0.25, 1.0);
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::AccentNext => {
+                    if left {
+                        const PALETTE: [[f32; 3]; 7] = [
+                            [0.62, 0.90, 0.98],
+                            [0.96, 0.66, 0.72],
+                            [0.72, 0.88, 0.70],
+                            [0.98, 0.84, 0.56],
+                            [0.78, 0.68, 0.98],
+                            [0.95, 0.64, 0.50],
+                            [0.55, 0.82, 0.94],
+                        ];
+                        self.config.panel_accent = next_palette(self.config.panel_accent, &PALETTE);
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::BgNext => {
+                    if left {
+                        const PALETTE: [[f32; 3]; 5] = [
+                            [0.066, 0.078, 0.118],
+                            [0.05, 0.05, 0.07],
+                            [0.11, 0.09, 0.13],
+                            [0.07, 0.11, 0.12],
+                            [0.14, 0.11, 0.09],
+                        ];
+                        self.config.panel_bg = next_palette(self.config.panel_bg, &PALETTE);
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::CycleAudioServer => {
+                    if left {
+                        self.config.audio_server = match self.config.audio_server {
+                            config::AudioServer::PulseAudio => config::AudioServer::PipeWire,
+                            config::AudioServer::PipeWire => config::AudioServer::PulseAudio,
+                        };
+                        self.ring_menu.set_audio_server(self.config.audio_server);
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::ActivateDisplay(id) => {
+                    if left {
+                        if let Some(idx) = self.displays.iter().position(|d| d.id == id) {
+                            self.switch_display_to(idx);
+                            self.ring_menu.mark_dirty();
+                        }
+                    }
+                }
+                PanelHit::CycleDisplayMode(id, dir) => {
+                    if left {
+                        let modes = self
+                            .displays
+                            .iter()
+                            .find(|d| d.id == id)
+                            .map(|d| d.available_modes.clone())
+                            .unwrap_or_default();
+                        if !modes.is_empty() {
+                            let cur = self
+                                .displays
+                                .iter()
+                                .find(|d| d.id == id)
+                                .and_then(|d| modes.iter().position(|m| *m == d.mode_info))
+                                .unwrap_or(0);
+                            let len = modes.len() as i32;
+                            let next = ((cur as i32 + dir).rem_euclid(len)) as usize;
+                            let m = modes[next];
+                            let entry = self.config.outputs.entry(id.clone()).or_default();
+                            entry.resolution = Some((m.w, m.h));
+                            entry.refresh = Some(m.refresh);
+                            let _ = config::save_output_settings(&self.config, &id);
+                            self.outputs_dirty = true;
+                            self.ring_menu.mark_dirty();
+                        }
+                    }
+                }
+                PanelHit::CycleDisplayDepth(id) => {
+                    if left {
+                        let cur = self
+                            .config
+                            .outputs
+                            .get(&id)
+                            .map(|o| o.color_depth)
+                            .unwrap_or(8);
+                        const OPTS: [u32; 4] = [8, 10, 12, 0];
+                        let idx = OPTS
+                            .iter()
+                            .position(|d| *d == cur)
+                            .map(|i| (i + 1) % OPTS.len())
+                            .unwrap_or(0);
+                        let next = OPTS[idx];
+                        let entry = self.config.outputs.entry(id.clone()).or_default();
+                        entry.color_depth = next;
+                        if entry.resolution.is_none()
+                            && entry.refresh.is_none()
+                            && entry.color_depth == 8
+                        {
+                            self.config.outputs.remove(&id);
+                        }
+                        let _ = config::save_output_settings(&self.config, &id);
+                        self.outputs_dirty = true;
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::ToggleElement(name) => {
+                    if left {
+                        if let Some(pos) = self
+                            .config
+                            .panel_elements
+                            .iter()
+                            .position(|e| e == &name)
+                        {
+                            self.config.panel_elements.remove(pos);
+                        } else {
+                            self.config.panel_elements.push(name);
+                        }
+                        let _ = config::save_panel_settings(&self.config);
+                        self.ring_menu.mark_dirty();
+                    }
+                }
+                PanelHit::MoveElement(name, dir) => {
+                    if left {
+                        if let Some(pos) = self
+                            .config
+                            .panel_elements
+                            .iter()
+                            .position(|e| e == &name)
+                        {
+                            let target = (pos as i32 + dir)
+                                .clamp(0, self.config.panel_elements.len() as i32 - 1)
+                                as usize;
+                            if target != pos {
+                                self.config.panel_elements.swap(pos, target);
+                                let _ = config::save_panel_settings(&self.config);
+                                self.ring_menu.mark_dirty();
+                            }
+                        }
+                    }
+                }
+                PanelHit::BindRow(idx) => {
+                    if left {
+                        let id = self
+                            .ring_menu
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.bind_rows.get(idx))
+                            .map(|r| r.id.clone());
+                        if let Some(id) = id {
+                            let action = self
+                                .config
+                                .binds
+                                .iter()
+                                .find(|b| config::action_config_text(&b.action) == id)
+                                .map(|b| b.action.clone());
+                            if let Some(action) = action {
+                                self.bind_capture = Some(action);
+                                self.ring_menu.set_awaiting_bind(Some(id));
+                            }
+                        }
+                    }
+                }
+                PanelHit::Panel => {}
             }
         } else {
             if code == 0x110 {
-                if let Some(idx) = self.ring_slider_drag.take() {
-                    self.ring_menu.commit_slider(idx, &self.socket_name);
+                if let Some(kind) = self.ring_slider_drag.take() {
+                    self.ring_menu.commit_slider(kind, &self.socket_name, self.config.audio_server);
                 }
             }
             self.swallowed_buttons.remove(&code);
@@ -1774,6 +3160,16 @@ impl State {
                 (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
         }
         self.update_ring_slider_drag();
+        return;
+    }
+    if self.radial_menu.open {
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 =
+                (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 =
+                (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_radial_slider_drag();
         return;
     }
     if size.w > 0 && size.h > 0 {
@@ -1810,6 +3206,15 @@ InputEvent::PointerMotionAbsolute { event } => {
             self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
         }
         self.update_ring_slider_drag();
+        return;
+    }
+    if self.radial_menu.open {
+        let size = self.backend.size();
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_radial_slider_drag();
         return;
     }
     self.cursor_pos = pos;
@@ -1854,6 +3259,11 @@ InputEvent::PointerMotionAbsolute { event } => {
 
         if self.ring_menu.open {
             self.handle_ring_button(code, state);
+            return;
+        }
+
+        if self.radial_menu.open {
+            self.handle_radial_button(code, state);
             return;
         }
 
@@ -2017,7 +3427,21 @@ InputEvent::PointerMotionAbsolute { event } => {
                         0.0
                     };
                     if scroll_steps.abs() > 1e-4 {
-                        self.ring_menu.scroll_apps(if scroll_steps > 0.0 { 1 } else { -1 });
+                        self.ring_menu.scroll(if scroll_steps > 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
+                if self.radial_menu.open {
+                    let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
+                        (v120 as f32) / 120.0
+                    } else if let Some(v) = event.amount(Axis::Vertical) {
+                        (v as f32) / 15.0
+                    } else {
+                        0.0
+                    };
+                    if scroll_steps.abs() > 1e-4 {
+                        self.radial_menu
+                            .scroll_apps(if scroll_steps > 0.0 { 1 } else { -1 });
                     }
                     return;
                 }
@@ -2199,6 +3623,43 @@ InputEvent::PointerMotionAbsolute { event } => {
                                 return FilterResult::Forward;
                             }
 
+                            if state.bind_capture.is_some() {
+                                if key_state == KeyState::Pressed {
+                                    let action = state.bind_capture.take();
+                                    state.swallowed_keys.insert(sym);
+                                    if sym == Keysym::Escape {
+                                        state.ring_menu.set_awaiting_bind(None);
+                                        return FilterResult::Intercept(());
+                                    }
+                                    if let Some(action) = action {
+                                        let key_label =
+                                            smithay::input::keyboard::xkb::keysym_get_name(sym);
+                                        let new_bind = Keybind {
+                                            mods: cur_mods,
+                                            keysym: sym,
+                                            key_label,
+                                            action: action.clone(),
+                                        };
+                                        if let Some(slot) = state
+                                            .config
+                                            .binds
+                                            .iter_mut()
+                                            .find(|b| b.action == action)
+                                        {
+                                            *slot = new_bind;
+                                        } else {
+                                            state.config.binds.push(new_bind);
+                                        }
+                                        let _ = config::save_binds_explicit(
+                                            &state.config.binds,
+                                            state.config.main_mod,
+                                        );
+                                        state.ring_menu.set_awaiting_bind(None);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
+
                             if state.ring_menu.open {
                                 if key_state == KeyState::Pressed {
                                     let raw = sym.raw();
@@ -2210,6 +3671,9 @@ InputEvent::PointerMotionAbsolute { event } => {
                                             matches!(
                                                 b.action,
                                                 Action::RingMenu
+                                                    | Action::SettingsMenu
+                                                    | Action::DisplayNext
+                                                    | Action::DisplayPrev
                                                     | Action::VolumeUp
                                                     | Action::VolumeDown
                                                     | Action::VolumeMute
@@ -2229,6 +3693,44 @@ InputEvent::PointerMotionAbsolute { event } => {
                                         state.ring_menu.change_page(1);
                                     } else if raw == 0xff55 {
                                         state.ring_menu.change_page(-1);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
+
+                            if state.radial_menu.open {
+                                if key_state == KeyState::Pressed {
+                                    let raw = sym.raw();
+                                    if let Some(bind) = state
+                                        .config
+                                        .binds
+                                        .iter()
+                                        .find(|b| {
+                                            matches!(
+                                                b.action,
+                                                Action::RingMenu
+                                                    | Action::SettingsMenu
+                                                    | Action::DisplayNext
+                                                    | Action::DisplayPrev
+                                                    | Action::VolumeUp
+                                                    | Action::VolumeDown
+                                                    | Action::VolumeMute
+                                                    | Action::BrightnessUp
+                                                    | Action::BrightnessDown
+                                            ) && b.mods == cur_mods
+                                                && b.keysym == sym
+                                        })
+                                    {
+                                        triggered_action = Some(bind.action.clone());
+                                        return FilterResult::Intercept(());
+                                    }
+                                    if sym == Keysym::Escape {
+                                        state.radial_slider_drag = None;
+                                        state.radial_menu.close();
+                                    } else if raw == 0xff56 {
+                                        state.radial_menu.change_page(1);
+                                    } else if raw == 0xff55 {
+                                        state.radial_menu.change_page(-1);
                                     }
                                 }
                                 return FilterResult::Intercept(());
@@ -2385,7 +3887,7 @@ impl XdgShellHandler for State {
     }
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let (w, h) = self.config.window_size;
-        self.output.enter(surface.wl_surface());
+        self.enter_all_outputs(surface.wl_surface());
         surface.with_pending_state(|state| {
             state.size = Some((w, h).into());
             state.states.set(xdg_toplevel::State::Activated);
@@ -2394,7 +3896,7 @@ impl XdgShellHandler for State {
         self.phase_counter += 1.37;
         let spawn_dir = dir_from_yaw_pitch(self.target_yaw, self.target_pitch);
         let spawn_pos = self.target_pos + spawn_dir * self.config.spawn_dist;
-        let win = Window3D::new(
+        let mut win = Window3D::new(
             surface,
             spawn_pos,
             self.target_yaw,
@@ -2403,13 +3905,25 @@ impl XdgShellHandler for State {
             h,
             self.phase_counter,
         );
+        let right = {
+            let r = spawn_dir.cross(Vec3::Y);
+            if r.length_squared() > 1e-6 {
+                r.normalize()
+            } else {
+                Vec3::X
+            }
+        };
+        let up = right.cross(spawn_dir).normalize_or_zero();
+        let new_half_w = (win.target_scale.0 * QUAD_HALF_W).max(0.08);
+        let new_half_h = (win.target_scale.1 * QUAD_HALF_H).max(0.06);
+        win.pos += self.spawn_offset(new_half_w, new_half_h, right, up);
         self.windows.push(win);
         self.focused_idx = self.windows.len() - 1;
         self.update_focus();
     }
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         let geom = positioner.get_geometry();
-        self.output.enter(surface.wl_surface());
+        self.enter_all_outputs(surface.wl_surface());
         surface.with_pending_state(|state| {
             state.geometry = geom;
         });
@@ -2507,7 +4021,7 @@ impl WlrLayerShellHandler for State {
         _layer: Layer,
         _namespace: String,
     ) {
-        self.output.enter(surface.wl_surface());
+        self.enter_all_outputs(surface.wl_surface());
         surface.send_configure();
         let mut l = Layer3D {
             surface,
@@ -2616,7 +4130,7 @@ impl WaylandDndGrabHandler for State {
         self.dnd_icon_physics_ready = false;
         self.dnd_icon = icon.clone();
         if let Some(ref icon) = icon {
-            self.output.enter(icon);
+            self.enter_all_outputs(icon);
         }
         match type_ {
             GrabType::Pointer => {
