@@ -22,6 +22,7 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 
 - `fps = X` : specifies a capped framerate. 0 implies the maximum your monitor can produce.
 
+- `audioserver = "pipewire" | "pulseaudio"` : chooses the audio backend for the panel volume/mute controls and recordings. `pipewire` (default) uses `wpctl` and `pw-record`; `pulseaudio` uses `pactl` and `parec`. It can also be toggled in Settings → Appearance → `AUDIO`; the panel poller updates immediately, recordings use the value active when recording starts.
 - `window_size = [X,Y]` : specifies width and height of a window spawned by default.
 
 - `spawn_dist = X.X` : distance of a window spawned by default from the camera, default to around 2
@@ -32,7 +33,8 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 
 - `autostart = "CMD"` : command launched once when dimwm starts (shell syntax, with `WAYLAND_DISPLAY` set). Repeat the key for multiple commands, or use a list: `autostart = ["waybar", "mako"]` (multiline lists work too).
 
-- `bind = Mod + Alt, Space, ring_menu` : toggles the radial ring menu (default `Mod+Alt+Space`). The center shows the clock/date and an apps button; the first ring holds the actual tray app icons (built-in StatusNotifierWatcher host), NetworkManager, PulseAudio volume slider, screen brightness slider and battery status; the second ring evenly displays running apps and automatically expands its radius when there are too many. Drag the volume/brightness sliders directly (right-click volume to mute), click an app/window icon to focus or launch it, use the mouse wheel in the app list to flip pages, and `Esc`/right-click to close. Items bounce in with a stagger when it opens and pop with a springy overshoot on hover; tray items needing attention pulse.
+- `bind = Mod + Alt, Space, panel_menu` : toggles the floating camera-attached 3D panel (default `Mod+Alt+Space`). Instead of a static screen overlay it flies in around the camera with spring physics, can be placed on any side (`panel_side = top|right|bottom|left`), resized (`panel_width`) and its elements/order customized (`panel_elements = ["launcher", "clock", "tray", "network", "audio", "brightness", "battery", "apps", "settings"]`). It contains the tray icons, NetworkManager, PulseAudio/brightness sliders, battery, clock/date, app launcher, running app icons and a settings button. Vertical panels (`left`/`right`) are slim bars whose width equals the single-row horizontal panel height (~82px); `panel_width` applies only to horizontal panels, while `panel_height` controls the vertical panel's length along the screen edge (`panel_width_mode` then acts as its height mode: fixed / fit_content / whole_screen). In vertical orientation the settings/apps panels keep a content-derived width (analogous to the content-derived height of the horizontal settings panel) so settings remain readable; volume and brightness sliders switch to vertical sliders inside the slim bar. Elements bounce and slide in with a stagger when the panel opens, pop with a springy overshoot on hover, and tray/attention items pulse.
+- `bind = Mod + Alt, Space, ring_menu` : accepted alias for `panel_menu` (also `ringmenu`, `radial_menu`, `menu`). Items bounce in with a stagger when it opens and pop with a springy overshoot on hover; tray items needing attention pulse.
 
 - `bind = Mod, O, overview` : toggles the overview (default `Mod+O`): every open window flies into a grid in front of the camera, shrunk just enough for all of them to fit on screen at once (hovering lifts a thumbnail). This is view-only — factual window sizes/positions are untouched, and closing the overview (or clicking a thumbnail, which also focuses that window) springs everything back exactly where it was. `Esc`/right-click on empty space exits without focusing.
 
@@ -40,7 +42,19 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
   - mouse: hold `Mod` and drag with LMB (`move_freehand`) to move a window in the camera plane; RMB drag orbits it around the camera (`move_orbit`); MMB drag rotates freely; side buttons rotate Y/X; `Mod + Z/X/C` + mouse move rotate around Y/X/Z; `Mod` alone + mouse move controls the camera. These live in `mouse_bind = ...` lines in the config.
   - keyboard: focused window can be moved with `Mod + Ctrl + arrows` (`move_window_left/right/up/down`) and `Mod + Ctrl + PageUp/PageDown` (`move_window_forward/back`); rebind or use `move_window_*` action names as needed. Also `Mod + Shift + wheel` moves the hovered/focused window forward/back, while `Mod + wheel` moves the camera.
 
-- recording (`Mod + R` / `Mod + Shift + P` pause) settings:
+- Multi-display (TTY/DRM): every connected output gets its own camera and view, while all outputs share the same 3D world (windows and popups live in the shared space and are rendered from every display camera, so moving/creating content on one display is visible from the others; our per-display camera zoom shifts the view eye rather than moving windows, keeping geometry identical across displays). Layer-shell surfaces are HUD-style quads attached to each display's camera. Each display remembers its own camera independently; pointer/keyboard camera controls and window interaction apply to the active display. Switch the active display with `Mod + Alt + Tab` (`display_next`) and `Mod + Alt + Shift + Tab` (`display_prev`) to control another display's camera (a HUD toast shows the newly active display; you can also click `USE` in the Displays settings tab). The floating panel, HUD, recordings and screenshots target the active display; with `fps = 0` the active display's refresh rate caps the loop.
+- Display hotplug: on TTY/DRM monitors are added/removed automatically (udev DRM change events plus a sysfs status fallback). Unplugged outputs lose their `wl_output` global and surfaces; newly connected outputs get a fresh DRM surface, `wl_output`, default camera and rendering automatically. Mode/color-depth changes from the Displays tab are applied live (the DRM surface is recreated for mode changes while preserving the display's camera).
+
+- Per-display settings: Settings → `DISPLAYS` lists every connected output with compact rows for resolution/refresh mode, per-display color depth (8/10/12-bit cycle, plus `AUTO` for driver/EDID default) and a `USE`/`ACTIVE` button to switch the active display. There is no global color-depth setting; every display has its own value (defaults to 8-bit). Values are saved per connector in `config.toml`:
+  ```toml
+  [output."eDP-1"]        # connector name as shown in /sys/class/drm
+  resolution = [1920, 1080]
+  refresh = 60
+  color_depth = 8       # DRM max bpc; default 8, 0 = driver/EDID auto (restart)
+  ```
+  Resolution/refresh changes recreate the display's DRM surface and apply immediately; color-depth changes update the connector's `max bpc` live on TTY/DRM. Typical depths are 8, 10 or 12 bits (values are clamped to each connector's driver range).
+
+- Recording (`Mod + R` / `Mod + Shift + P` pause) settings:
   ```toml
   record_resolution = [0, 0]     # [0, 0] = native output resolution
   record_fps = 0                  # 0 = compositor fps capped at 60
@@ -48,7 +62,10 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
   ```
   capture is GPU-scaled to the chosen resolution before readback/encoding, so lower resolutions/fps reduce recording lag a lot. Audio is muxed as AAC; if no sink monitor is available it falls back to video-only. Pause freezes both video and audio capture to keep them in sync.
 
-- media keys are bound by default: `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` -> `volume_up` / `volume_down` / `volume_mute`, and `XF86MonBrightnessUp` / `XF86MonBrightnessDown` -> `brightness_up` / `brightness_down`. They work through `pactl` (or `wpctl`) and `brightnessctl` (or `/sys/class/backlight` fallback) and can be rebound like any other action.
+- Panel width modes: `panel_width_mode = "fixed" | "fit_content" | "whole_screen"`. `fit_content` shrinks the panel to fit its elements, `whole_screen` stretches it edge-to-edge along its side (full width on top/bottom, full height on left/right). On `left`/`right` sides the panel is laid out vertically (elements stacked in full-width rows), and `panel_width` controls its thickness there.
+- Settings panel: `bind = Mod + Alt, S, settings_menu` (or the gear element) opens the same floating panel in settings mode. Appearance page: panel side, length mode (width mode horizontally / height mode vertically), size (width horizontally / height vertically), opacity, accent/background colors, audio backend (`PIPEWIRE` / `PULSEAUDIO`), enable/disable and reorder elements. Displays page: per-connected-display resolution/refresh, color depth and active-display switch. Binds page: click any binding and press the new key combination (`Esc` cancels); changes are saved back to `config.toml` immediately.
+
+- Media keys are bound by default: `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` -> `volume_up` / `volume_down` / `volume_mute`, and `XF86MonBrightnessUp` / `XF86MonBrightnessDown` -> `brightness_up` / `brightness_down`. They work through `pactl` (or `wpctl`) and `brightnessctl` (or `/sys/class/backlight` fallback) and can be rebound like any other action.
 
 the background fragment shader can declare these uniforms: `u_time`, `u_resolution`, `u_cam_pos`, `u_cam_yaw`, `u_cam_pitch`, `u_cam_dist`, `u_y_sign`, plus camera movement: `u_cam_vel` (vec3 velocity, units/sec), `u_cam_speed` / `u_move_speed` (float, its length), `u_cam_ang_vel` (vec2 yaw/pitch rates, rad/sec) and `u_cam_dist_vel` (float zoom rate). Shaders using `u_time` or the movement uniforms redraw every frame; others are cached and only re-render when the camera moves.
 

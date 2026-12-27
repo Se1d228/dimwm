@@ -5,6 +5,7 @@ mod scene;
 mod state;
 
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -16,23 +17,22 @@ use std::{
 use smithay::{
     backend::{
         allocator::{
-            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-            Fourcc,
+            gbm::GbmDevice,
         },
-        drm::{DrmDevice, DrmDeviceFd, DrmEvent, GbmBufferedSurface},
+        drm::{DrmDevice, DrmDeviceFd, DrmEvent},
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             gles::GlesTexture, glow::GlowRenderer, Bind, Color32F, Frame, Renderer,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
-        udev,
+        udev::{self, UdevBackend, UdevEvent},
         winit::{self, WinitEvent},
     },
     output::Mode,
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, Mode as TriggerMode, PostAction},
-        drm::control::{connector, Device as ControlDevice, ModeTypeFlags},
+        drm::control::{connector, Device as ControlDevice},
         input::Libinput,
         rustix::fs::OFlags,
         wayland_server::{Display, ListeningSocket},
@@ -41,7 +41,7 @@ use smithay::{
     wayland::compositor::CompositorClientState,
 };
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 use crate::{
     config::Config,
@@ -50,8 +50,11 @@ use crate::{
         render_3d_offscreen, save_screenshot_and_copy, CamMotion, Gl3dPipeline, HudState,
         ScreenRecorder,
     },
-    scene::{compute_popup_model, resolve_window_collisions},
-    state::{ActiveBackend, ClientState, State},
+    scene::{compute_popup_model, compute_view_proj, resolve_window_collisions},
+    state::{
+        choose_drm_mode, collect_available_modes, create_tty_surface, set_connector_max_bpc,
+        ActiveBackend, ClientState, DisplayInit, DisplayModeInfo, State,
+    },
 };
 
 static SIGUSR1_SCREENSHOT: AtomicBool = AtomicBool::new(false);
@@ -63,6 +66,26 @@ extern "C" fn on_sigusr1(_: libc::c_int) {
 
 extern "C" fn on_sigusr2(_: libc::c_int) {
     SIGUSR2_RECORD.store(true, Ordering::SeqCst);
+}
+
+fn sysfs_connector_status() -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || !name.contains('-') {
+            continue;
+        }
+        let Some((_, conn)) = name.split_once('-') else {
+            continue;
+        };
+        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        out.push((conn.to_string(), status.trim() == "connected"));
+    }
+    out.sort();
+    out
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -87,18 +110,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut winit_evt_loop = None;
 
-    let (mut backend, initial_mode, refresh_hz) = if is_nested {
+    let (mut backend, display_inits) = if is_nested {
         let (backend, evt_loop) = winit::init::<GlowRenderer>()?;
         let size = backend.window_size();
         winit_evt_loop = Some(evt_loop);
         let hz = if config.fps > 0 { config.fps } else { 180 };
+        let mode = Mode {
+            size,
+            refresh: (hz * 1000) as i32,
+        };
         (
             ActiveBackend::Winit(backend),
-            Mode {
-                size,
-                refresh: (hz * 1000) as i32,
-            },
-            hz,
+            vec![DisplayInit {
+                id: "winit".to_string(),
+                mode,
+                mode_info: DisplayModeInfo {
+                    w: size.w,
+                    h: size.h,
+                    refresh: hz,
+                },
+                refresh_hz: hz,
+                available_modes: vec![DisplayModeInfo {
+                    w: size.w,
+                    h: size.h,
+                    refresh: hz,
+                }],
+            }],
         )
     } else {
         let (mut session, session_notifier) = LibSeatSession::new()?;
@@ -112,66 +149,105 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
 
         let (mut drm, drm_notifier) = DrmDevice::new(drm_fd.clone(), true)?;
-        let gbm = GbmDevice::new(drm_fd)?;
+        let gbm = GbmDevice::new(drm_fd.clone())?;
         let egl_display = unsafe { EGLDisplay::new(gbm.clone())? };
         let egl_context = EGLContext::new(&egl_display)?;
-        let renderer = unsafe { GlowRenderer::new(egl_context)? };
+        let mut renderer = unsafe { GlowRenderer::new(egl_context)? };
 
         let res = drm.resource_handles()?;
-        let conn = res
+        let connectors: Vec<_> = res
             .connectors()
             .iter()
             .filter_map(|&c| drm.get_connector(c, true).ok())
-            .find(|c| c.state() == connector::State::Connected)
-            .ok_or("no connected display found")?;
-
-        let target_fps = config.fps;
-        let drm_mode = if target_fps > 0 {
-            conn.modes()
-                .iter()
-                .max_by_key(|m| {
-                    let (w, h) = m.size();
-                    let hz = m.vrefresh();
-                    let fps_diff = (hz as i32 - target_fps as i32).abs();
-                    (w as u64 * h as u64, -fps_diff)
-                })
-                .copied()
-        } else {
-            conn.modes()
-                .iter()
-                .max_by_key(|m| {
-                    let (w, h) = m.size();
-                    (w as u64 * h as u64, m.vrefresh())
-                })
-                .copied()
+            .filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
+            .collect();
+        if connectors.is_empty() {
+            return Err("no connected display found".into());
         }
-        .or_else(|| {
-            conn.modes()
+        let mut used_crtcs: HashSet<_> = HashSet::new();
+        let mut tty_displays = Vec::new();
+        let mut inits: Vec<DisplayInit> = Vec::new();
+        for conn in connectors.into_iter() {
+            let Some(crtc) = conn
+                .encoders()
                 .iter()
-                .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-                .copied()
-        })
-        .ok_or("display has no available video modes")?;
+                .filter_map(|&e| drm.get_encoder(e).ok())
+                .find_map(|enc| {
+                    res.filter_crtcs(enc.possible_crtcs())
+                        .into_iter()
+                        .find(|c| !used_crtcs.contains(c))
+                })
+                .or_else(|| {
+                    res.crtcs()
+                        .iter()
+                        .copied()
+                        .find(|c| !used_crtcs.contains(c))
+                })
+            else {
+                eprintln!(
+                    "[dimwm] no free CRTC for connector {}, skipping",
+                    conn
+                );
+                continue;
+            };
+            used_crtcs.insert(crtc);
 
-        let crtc = conn
-            .encoders()
-            .iter()
-            .filter_map(|&e| drm.get_encoder(e).ok())
-            .find_map(|enc| res.filter_crtcs(enc.possible_crtcs()).into_iter().next())
-            .ok_or("no available CRTC found")?;
-
-        let drm_surface = drm.create_surface(crtc, drm_mode, &[conn.handle()])?;
-        let allocator = GbmAllocator::new(
-            gbm,
-            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-        );
-        let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
-        let surface = GbmBufferedSurface::new(
-            drm_surface,
-            allocator,
-            &[Fourcc::Argb8888, Fourcc::Xrgb8888],
-            render_formats,
-        )?;
+            let id = conn.to_string();
+            let out_cfg = config.outputs.get(&id).cloned().unwrap_or_default();
+            let Some(drm_mode) = choose_drm_mode(&conn, &out_cfg, config.fps) else {
+                continue;
+            };
+            let depth = out_cfg.color_depth;
+            if depth > 0 {
+                match set_connector_max_bpc(&drm_fd, conn.handle(), depth) {
+                    Ok(effective) => {
+                        if effective != depth {
+                            eprintln!(
+                                "[dimwm] connector {}: requested color depth {} clamped to {} bpc by driver",
+                                id, depth, effective
+                            );
+                        }
+                    }
+                    Err(err) => eprintln!(
+                        "[dimwm] connector {}: could not set color depth {} ({}); leaving driver default",
+                        id, depth, err
+                    ),
+                }
+            }
+            let surface = match create_tty_surface(
+                &mut drm,
+                &gbm,
+                &mut renderer,
+                id.clone(),
+                crtc,
+                conn.handle(),
+                drm_mode,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[dimwm] connector {id}: could not create surface: {err}");
+                    continue;
+                }
+            };
+            let mode = Mode::from(drm_mode);
+            let size = mode.size;
+            let hz = drm_mode.vrefresh().max(60);
+            inits.push(DisplayInit {
+                id: id.clone(),
+                mode,
+                mode_info: DisplayModeInfo {
+                    w: size.w,
+                    h: size.h,
+                    refresh: drm_mode.vrefresh(),
+                },
+                refresh_hz: hz,
+                available_modes: collect_available_modes(&conn),
+            });
+            tty_displays.push(surface);
+        }
+        if tty_displays.is_empty() {
+            return Err("no usable connected display found".into());
+        }
 
         let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(
             session.clone().into(),
@@ -190,18 +266,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         event_loop
             .handle()
             .insert_source(drm_notifier, |event, _, state| {
-                if let DrmEvent::VBlank(_) = event {
-                    if let ActiveBackend::Tty {
-                        surface,
-                        waiting_for_vblank,
-                        ..
-                    } = &mut state.backend
-                    {
-                        let _ = surface.frame_submitted();
-                        *waiting_for_vblank = false;
+                if let DrmEvent::VBlank(ev_crtc) = event {
+                    if let ActiveBackend::Tty { displays, .. } = &mut state.backend {
+                        if let Some(d) = displays.iter_mut().find(|d| d.crtc == ev_crtc) {
+                            let _ = d.surface.frame_submitted();
+                            d.waiting_for_vblank = false;
+                        }
                     }
                 }
             })?;
+
+        let drm_dev_id = drm.device_id();
+        match UdevBackend::new(session.seat()) {
+            Ok(udev_backend) => {
+                event_loop.handle().insert_source(
+                    udev_backend,
+                    move |event, _, state| {
+                        if let UdevEvent::Changed { device_id } = event {
+                            if device_id == drm_dev_id {
+                                state.outputs_dirty = true;
+                                state.outputs_force_probe = true;
+                            }
+                        }
+                    },
+                )?;
+            }
+            Err(err) => eprintln!("[dimwm] udev hotplug monitor unavailable: {err}"),
+        }
 
         event_loop
             .handle()
@@ -216,34 +307,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let ActiveBackend::Tty {
                         drm,
                         libinput,
-                        waiting_for_vblank,
+                        displays,
                         ..
                     } = &mut state.backend
                     {
                         let _ = libinput.resume();
                         let _ = drm.activate(false);
-                        *waiting_for_vblank = false;
+                        for d in displays.iter_mut() {
+                            d.waiting_for_vblank = false;
+                            d.needs_redraw = true;
+                        }
                     }
+                    state.outputs_dirty = true;
                 }
             })?;
 
-        let (w, h) = drm_mode.size();
-        let hz = drm_mode.vrefresh().max(60);
-        let size: Size<i32, Physical> = (w as i32, h as i32).into();
-        let mode = Mode::from(drm_mode);
-
         (
             ActiveBackend::Tty {
-                surface,
+                displays: tty_displays,
+                active_display: 0,
                 renderer,
                 drm,
+                gbm,
                 libinput,
                 session,
-                size,
-                waiting_for_vblank: false,
             },
-            mode,
-            hz,
+            inits,
         )
     };
 
@@ -252,22 +341,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .renderer()
         .with_context(|gl| unsafe { Gl3dPipeline::new(gl, bg_src.as_deref()) })?;
 
-    let mut state = State::new(
-        &dh,
-        socket_name.clone(),
-        config,
-        backend,
-        initial_mode,
-        refresh_hz,
-    );
+    let display_count = display_inits.len();
+    let first_mode = display_inits[0].mode;
+    let first_hz = display_inits[0].refresh_hz;
+    let mut state = State::new(&dh, socket_name.clone(), config, backend, display_inits);
     state.start_autostart();
 
     println!(
-        "dimwm started ({}, {}x{} @ {}Hz)! WAYLAND_DISPLAY={}",
+        "dimwm started ({}, {} display{}, {}x{} @ {}Hz)! WAYLAND_DISPLAY={}",
         if is_nested { "winit" } else { "TTY/DRM" },
-        initial_mode.size.w,
-        initial_mode.size.h,
-        refresh_hz,
+        display_count,
+        if display_count == 1 { "" } else { "s" },
+        first_mode.size.w,
+        first_mode.size.h,
+        first_hz,
         socket_name
     );
 
@@ -296,7 +383,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let mut offscreen_tex: Option<(Size<i32, BufferCoord>, GlesTexture)> = None;
+    let mut offscreen_textures: HashMap<String, Option<(Size<i32, BufferCoord>, GlesTexture)>> =
+        HashMap::new();
+    let mut last_render_display = usize::MAX;
     let mut recorder: Option<ScreenRecorder> = None;
     let mut saved_toast: Option<(String, Instant)> = None;
     let mut screenshot_toast: Option<(String, u32, u32, Instant)> = None;
@@ -330,6 +419,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut prev_cam_pitch = 0.0_f32;
     let mut prev_cam_dist = 0.0_f32;
     let mut cam_motion = CamMotion::default();
+    let mut last_hotplug_check = Instant::now();
+    let mut last_conn_status = sysfs_connector_status();
 
     while state.running {
         if SIGUSR1_SCREENSHOT.swap(false, Ordering::SeqCst) {
@@ -340,6 +431,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut force_frame = false;
+        // Cheap sysfs fallback for connector hotplug in addition to the udev
+        // event source. It only triggers a DRM force-probe when status changed.
+        if matches!(state.backend, ActiveBackend::Tty { .. })
+            && last_hotplug_check.elapsed() > Duration::from_millis(800)
+        {
+            last_hotplug_check = Instant::now();
+            let cur = sysfs_connector_status();
+            if cur != last_conn_status {
+                last_conn_status = cur;
+                state.outputs_dirty = true;
+                state.outputs_force_probe = true;
+            }
+        }
+        if state.outputs_dirty {
+            let force_probe = state.outputs_force_probe;
+            state.outputs_dirty = false;
+            state.outputs_force_probe = false;
+            state.refresh_displays(force_probe);
+            offscreen_textures.retain(|id, _| {
+                id == "winit" || state.displays.iter().any(|d| &d.id == id)
+            });
+            force_frame = true;
+        }
+        if let Some((_, shown_at)) = &state.display_toast {
+            if shown_at.elapsed() > Duration::from_millis(1800) {
+                state.display_toast = None;
+            }
+        }
         if state.shader_dirty {
             state.shader_dirty = false;
             force_frame = true;
@@ -353,15 +472,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             winit_loop.dispatch_new_events(|event| match event {
                 WinitEvent::Resized { size, .. } => {
                     let hz = state.effective_fps();
-                    state.output.change_current_state(
-                        Some(Mode {
-                            size,
-                            refresh: (hz * 1000) as i32,
-                        }),
-                        None,
-                        None,
-                        None,
-                    );
+                    let new_mode = Mode {
+                        size,
+                        refresh: (hz * 1000) as i32,
+                    };
+                    state.output.change_current_state(Some(new_mode), None, None, None);
+                    if let Some(d) = state.displays.get_mut(0) {
+                        d.mode = new_mode;
+                    }
                 }
                 WinitEvent::Input(ev) => state.handle_input(ev),
                 WinitEvent::CloseRequested => state.running = false,
@@ -391,6 +509,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if (state.target_dist - state.cam_dist).abs() < 1e-5 {
             state.cam_dist = state.target_dist;
         }
+        // Smooth the cameras of all other displays independently.
+        for i in 0..state.displays.len() {
+            if i == state.active_display {
+                continue;
+            }
+            let c = &mut state.displays[i].camera;
+            c.cam_pos += (c.target_pos - c.cam_pos) * smooth;
+            c.cam_yaw += (c.target_yaw - c.cam_yaw) * smooth;
+            c.cam_pitch += (c.target_pitch - c.cam_pitch) * smooth;
+            c.cam_dist += (c.target_dist - c.cam_dist) * smooth;
+            if (c.target_pos - c.cam_pos).length() < 1e-5 {
+                c.cam_pos = c.target_pos;
+            }
+            if (c.target_yaw - c.cam_yaw).abs() < 1e-5 {
+                c.cam_yaw = c.target_yaw;
+            }
+            if (c.target_pitch - c.cam_pitch).abs() < 1e-5 {
+                c.cam_pitch = c.target_pitch;
+            }
+            if (c.target_dist - c.cam_dist).abs() < 1e-5 {
+                c.cam_dist = c.target_dist;
+            }
+        }
+        state.save_active_camera_to_slot();
 
         // Derive this frame's camera velocity (units/sec, rad/sec for
         // yaw/pitch) from the smoothed positions above.
@@ -421,6 +563,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         prev_cam_dist = state.cam_dist;
 
         state.step_dnd_icon(dt);
+        state.step_panel(dt);
 
         // 1. Step window inertia physics
         let grabbed_idx = if state.space_pressed {
@@ -482,11 +625,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         state.auto_focus_visible();
+        let panel_style = state.panel_style_snapshot();
+        let panel_bind_rows = if state.ring_menu.open {
+            state.panel_bind_rows_snapshot()
+        } else {
+            Vec::new()
+        };
+        let awaiting_bind = state.bind_capture.as_ref().map(config::action_config_text);
+        let panel_display_rows = if state.ring_menu.open {
+            state.display_rows_snapshot()
+        } else {
+            Vec::new()
+        };
+        let panel_cursor_local = state.panel_local_cursor();
         let ring_serial = state.ring_menu.sync(
             &state.windows,
             state.focused_idx,
-            state.cursor_pos,
+            panel_cursor_local,
             state.backend.size(),
+            &panel_style,
+            &panel_bind_rows,
+            &panel_display_rows,
+            awaiting_bind.as_deref(),
         );
 
         let mut loop_idle = false;
@@ -516,7 +676,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         state.effective_fps().min(60)
                     };
-                    match ScreenRecorder::start(rw, rh, capture_fps, state.config.record_audio) {
+                    match ScreenRecorder::start(
+                        rw,
+                        rh,
+                        capture_fps,
+                        state.config.record_audio,
+                        state.config.audio_server,
+                    ) {
                         Ok(rec) => {
                             saved_toast = None;
                             recorder = Some(rec);
@@ -558,12 +724,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     w: *w,
                     h: *h,
                 })
+            } else if let Some((filename, _)) = saved_toast.as_ref() {
+                Some(HudState::Saved {
+                    filename: filename.clone(),
+                })
             } else {
-                saved_toast
+                state
+                    .display_toast
                     .as_ref()
-                    .map(|(filename, _)| HudState::Saved {
-                        filename: filename.clone(),
-                    })
+                    .map(|(text, _)| HudState::Display { text: text.clone() })
             };
 
             // --- Idle frame-skip -------------------------------------
@@ -574,12 +743,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let camera_settled = state.cam_pos == state.target_pos
                 && state.cam_yaw == state.target_yaw
                 && state.cam_pitch == state.target_pitch
-                && state.cam_dist == state.target_dist;
+                && state.cam_dist == state.target_dist
+                && state.displays.iter().all(|d| {
+                    d.camera.cam_pos == d.camera.target_pos
+                        && d.camera.cam_yaw == d.camera.target_yaw
+                        && d.camera.cam_pitch == d.camera.target_pitch
+                        && d.camera.cam_dist == d.camera.target_dist
+                });
             let mut scene_changed = force_frame
                 || !rendered_once
                 || state.region_screenshot_active
                 || !camera_settled
                 || last_render_size != Some(win_size)
+                || state.active_display != last_render_display
                 // The cursor quad is only drawn from cursor_pos on TTY;
                 // on winit the host draws the cursor, so moves are free
                 // (hover effects are covered by is_settled below).
@@ -600,7 +776,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             scene_changed = true;
                             break 'scene_scan;
                         }
-                        if win.dirty && win.is_visible(vp, state.cam_dist, elapsed_secs) {
+                        if win.dirty && win.is_visible(vp, elapsed_secs) {
                             scene_changed = true;
                             break 'scene_scan;
                         }
@@ -633,10 +809,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 &state.windows,
                                 &state.layers,
                                 state.focused_idx,
-                                state.cam_pos,
+                                scene::camera_eye(
+                                    state.cam_pos,
+                                    state.cam_yaw,
+                                    state.cam_pitch,
+                                    state.cam_dist,
+                                ),
                                 state.cam_yaw,
                                 state.cam_pitch,
-                                state.cam_dist,
                                 elapsed_secs,
                             )
                             .is_some_and(|(model, _, _)| quad_visible(vp * model));
@@ -657,8 +837,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || recorder.is_some()
                 || state.screenshot_requested
                 || state.region_screenshot_active
-                || state.dnd_icon.is_some();
-            let should_render = scene_changed || time_dependent;
+                || state.dnd_icon.is_some()
+                || state.ring_menu.open;
+            let content_changed = scene_changed || time_dependent;
+            // On TTY an output that was waiting for vblank when the scene
+            // changed still owes us a frame after its vblank arrives. Track
+            // that explicitly so the update is not lost when the global
+            // dirty flags have already been consumed by the other outputs.
+            let any_tty_pending = matches!(
+                &state.backend,
+                ActiveBackend::Tty { displays, .. }
+                    if displays
+                        .iter()
+                        .any(|d| d.needs_redraw && !d.waiting_for_vblank)
+            );
+            let should_render = content_changed || any_tty_pending;
             loop_idle = !should_render;
             let mut presented = false;
 
@@ -678,13 +871,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let mut offscreen_rendered = false;
+            let panel_model = if state.ring_menu.open {
+                state.ring_menu.view.as_ref().map(|v| state.panel_model(v))
+            } else {
+                None
+            };
             if should_render {
             match &mut state.backend {
                 ActiveBackend::Winit(winit_backend) => {
+                    let winit_tex_slot = offscreen_textures
+                        .entry("winit".to_string())
+                        .or_insert(None);
                     render_3d_offscreen(
                         winit_backend.renderer(),
                         &mut pipeline,
-                        &mut offscreen_tex,
+                        winit_tex_slot,
                         &mut state.windows,
                         &mut state.layers,
                         &mut state.popups,
@@ -718,9 +919,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         let mut frame = renderer.render(&mut fb, win_size, Transform::Normal)?;
-                        // The offscreen texture covers dst_rect completely,
-                        // so clearing first would be a wasted full-screen fill.
-                        if let Some((_, ref tex)) = offscreen_tex {
+                        if let Some((_, ref tex)) = offscreen_textures
+                            .get("winit")
+                            .and_then(|o| o.as_ref())
+                        {
                             frame.render_texture_from_to(
                                 tex,
                                 src_rect,
@@ -735,8 +937,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         {
                             let cursor_pos = state.cursor_pos;
-                            let ring_open = state.ring_menu.open;
-                            let ring_view = state.ring_menu.view.as_ref();
+                            let ring_view = if state.ring_menu.open {
+                                state.ring_menu.view.as_ref()
+                            } else {
+                                None
+                            };
                             let dnd_draw = if state.dnd_icon.is_some() {
                                 state
                                     .dnd_icon_cache
@@ -762,17 +967,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Some(ref hud) = hud_state {
                                     pipeline.render_hud(gl, hud, win_size, false);
                                 }
-                                if ring_open {
-                                    if let Some(view) = ring_view {
-                                        pipeline.render_ring_menu(
-                                            gl,
-                                            ring_serial,
-                                            view,
-                                            win_size,
-                                            false,
-                                            cursor_pos,
-                                        );
-                                    }
+                                if let (Some(view), Some(model)) = (ring_view, panel_model) {
+                                    pipeline.render_panel(
+                                        gl,
+                                        ring_serial,
+                                        view,
+                                        vp,
+                                        model,
+                                        win_size,
+                                        false,
+                                        cursor_pos,
+                                    );
                                 }
                                 if let Some((rect, dragging, cursor)) = region_overlay {
                                     pipeline.render_region_overlay(
@@ -787,70 +992,137 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     presented = true;
                 }
                 ActiveBackend::Tty {
+                    displays,
+                    active_display,
                     renderer,
-                    surface,
-                    waiting_for_vblank,
                     ..
                 } => {
-                    if !*waiting_for_vblank {
+                    if content_changed {
+                        for d in displays.iter_mut() {
+                            d.needs_redraw = true;
+                        }
+                    }
+                    let active_di = (*active_display).min(displays.len().saturating_sub(1));
+                    for di in 0..displays.len() {
+                        if displays[di].waiting_for_vblank || !displays[di].needs_redraw {
+                            continue;
+                        }
+                        let disp_size = displays[di].size;
+                        if disp_size.w <= 0 || disp_size.h <= 0 {
+                            continue;
+                        }
+                        let is_active = di == active_di;
+                        let disp_id = displays[di].id.clone();
+                        let (d_cam_pos, d_cam_yaw, d_cam_pitch, d_cam_dist, d_cam_motion) =
+                            if is_active {
+                                (
+                                    state.cam_pos,
+                                    state.cam_yaw,
+                                    state.cam_pitch,
+                                    state.cam_dist,
+                                    cam_motion,
+                                )
+                            } else {
+                                let c = state
+                                    .displays
+                                    .get(di)
+                                    .map(|d| d.camera)
+                                    .unwrap_or_default();
+                                (
+                                    c.cam_pos,
+                                    c.cam_yaw,
+                                    c.cam_pitch,
+                                    c.cam_dist,
+                                    CamMotion::default(),
+                                )
+                            };
+                        let disp_vp = compute_view_proj(
+                            disp_size,
+                            d_cam_pos,
+                            d_cam_yaw,
+                            d_cam_pitch,
+                            d_cam_dist,
+                            true,
+                        );
+                        let disp_tex_slot = offscreen_textures
+                            .entry(disp_id.clone())
+                            .or_insert(None);
                         render_3d_offscreen(
                             renderer,
                             &mut pipeline,
-                            &mut offscreen_tex,
+                            disp_tex_slot,
                             &mut state.windows,
                             &mut state.layers,
                             &mut state.popups,
                             state.focused_idx,
-                            vp,
-                            state.cam_pos,
-                            state.cam_yaw,
-                            state.cam_pitch,
-                            state.cam_dist,
-                            cam_motion,
+                            disp_vp,
+                            d_cam_pos,
+                            d_cam_yaw,
+                            d_cam_pitch,
+                            d_cam_dist,
+                            d_cam_motion,
                             bg,
                             state.config.bg_shader_scale,
                             elapsed_secs,
                             state.cursor_pos,
                             true,
-                            // Selection/ring overlays draw their own cursor on
-                            // top (and keep it out of captures).
-                            !state.region_screenshot_active && !state.ring_menu.open,
-                            win_size,
+                            is_active
+                                && !state.region_screenshot_active
+                                && !state.ring_menu.open,
+                            disp_size,
                         )?;
-                        offscreen_rendered = true;
+                        if is_active {
+                            offscreen_rendered = true;
+                        }
 
-                        if let Ok((mut dmabuf, _age)) = surface.next_buffer() {
+                        if let Ok((mut dmabuf, _age)) = displays[di].surface.next_buffer() {
                             {
-                                let dnd_surface = state.dnd_icon.clone();
-                                if let Some(icon) = dnd_surface {
-                                    let _ = prepare_dnd_icon(
-                                        renderer,
-                                        &icon,
-                                        &mut state.dnd_icon_cache,
-                                        &mut state.dnd_icon_origin,
-                                        &mut state.dnd_icon_dirty,
-                                    );
+                                if is_active {
+                                    let dnd_surface = state.dnd_icon.clone();
+                                    if let Some(icon) = dnd_surface {
+                                        let _ = prepare_dnd_icon(
+                                            renderer,
+                                            &icon,
+                                            &mut state.dnd_icon_cache,
+                                            &mut state.dnd_icon_origin,
+                                            &mut state.dnd_icon_dirty,
+                                        );
+                                    }
                                 }
                                 let mut fb = renderer.bind(&mut dmabuf)?;
                                 let mut frame =
-                                    renderer.render(&mut fb, win_size, Transform::Normal)?;
-                                if let Some((_, ref tex)) = offscreen_tex {
+                                    renderer.render(&mut fb, disp_size, Transform::Normal)?;
+                                let disp_buf_size: Size<i32, BufferCoord> =
+                                    (disp_size.w, disp_size.h).into();
+                                let disp_dst_rect = Rectangle::from_size(disp_size);
+                                let disp_src_rect =
+                                    Rectangle::from_size(disp_buf_size).to_f64();
+                                if let Some((_, ref tex)) = offscreen_textures
+                                    .get(&disp_id)
+                                    .and_then(|o| o.as_ref())
+                                {
                                     frame.render_texture_from_to(
                                         tex,
-                                        src_rect,
-                                        dst_rect,
-                                        &[dst_rect],
+                                        disp_src_rect,
+                                        disp_dst_rect,
+                                        &[disp_dst_rect],
                                         &[],
                                         Transform::Normal,
                                         1.0,
                                     )?;
                                 } else {
-                                    frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
+                                    frame.clear(
+                                        Color32F::new(bg[0], bg[1], bg[2], 1.0),
+                                        &[disp_dst_rect],
+                                    )?;
                                 }
-                                {
+                                if is_active {
                                     let cursor_pos = state.cursor_pos;
-                                    let ring_open = state.ring_menu.open;
-                                    let ring_view = state.ring_menu.view.as_ref();
+                                    let ring_view = if state.ring_menu.open {
+                                        state.ring_menu.view.as_ref()
+                                    } else {
+                                        None
+                                    };
                                     let dnd_draw = if state.dnd_icon.is_some() {
                                         state
                                             .dnd_icon_cache
@@ -869,36 +1141,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 dnd_pos,
                                                 (iw as f32, ih as f32),
                                                 dnd_angle,
-                                                win_size,
+                                                disp_size,
                                                 true,
                                             );
                                         }
                                         if let Some(ref hud) = hud_state {
-                                            pipeline.render_hud(gl, hud, win_size, true);
+                                            pipeline.render_hud(gl, hud, disp_size, true);
                                         }
-                                        if ring_open {
-                                            if let Some(view) = ring_view {
-                                                pipeline.render_ring_menu(
-                                                    gl,
-                                                    ring_serial,
-                                                    view,
-                                                    win_size,
-                                                    true,
-                                                    cursor_pos,
-                                                );
-                                            }
+                                        if let (Some(view), Some(model)) = (ring_view, panel_model) {
+                                            pipeline.render_panel(
+                                                gl,
+                                                ring_serial,
+                                                view,
+                                                disp_vp,
+                                                model,
+                                                disp_size,
+                                                true,
+                                                cursor_pos,
+                                            );
                                         }
                                         if let Some((rect, dragging, cursor)) = region_overlay {
                                             pipeline.render_region_overlay(
-                                                gl, rect, dragging, cursor, win_size, true,
+                                                gl, rect, dragging, cursor, disp_size, true,
                                             );
                                         }
                                     });
                                 }
                                 let _ = frame.finish()?;
                             }
-                            if surface.queue_buffer(None, None, ()).is_ok() {
-                                *waiting_for_vblank = true;
+                            if displays[di].surface.queue_buffer(None, None, ()).is_ok() {
+                                displays[di].waiting_for_vblank = true;
+                                displays[di].needs_redraw = false;
                                 presented = true;
                             }
                         }
@@ -910,6 +1183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if presented {
                 rendered_once = true;
                 last_render_size = Some(win_size);
+                last_render_display = state.active_display;
                 last_render_cursor = state.cursor_pos;
                 last_render_focused = state.focused_idx;
                 last_render_counts = (
@@ -925,7 +1199,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 presented_frame = true;
             }
 
-            if state.screenshot_requested {
+            let active_tex_key = if is_tty {
+                state
+                    .displays
+                    .get(state.active_display)
+                    .map(|d| d.id.clone())
+            } else {
+                Some("winit".to_string())
+            };
+            if state.screenshot_requested && offscreen_rendered {
                 // Full-screen captures read from the origin; region captures
                 // use the clamped selection rectangle. (Previously the
                 // full-screen path passed the stale selection start as the
@@ -935,7 +1217,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => (0, 0, win_size.w, win_size.h),
                 };
 
-                if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
+                if let Some(tex_id) = active_tex_key
+                    .as_ref()
+                    .and_then(|k| offscreen_textures.get(k))
+                    .and_then(|o| o.as_ref())
+                    .map(|(_, t)| t.tex_id())
+                {
                     state.screenshot_requested = false;
                     state.cancel_region_screenshot();
                     if let Some(rgba) = read_fbo_rgba_region(
@@ -968,7 +1255,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let now = Instant::now();
                     let slots = rec.due_capture_slots(now);
                     if slots > 0 {
-                        if let Some((src_size, tex)) = offscreen_tex.as_ref() {
+                        if let Some((src_size, tex)) = active_tex_key
+                            .as_ref()
+                            .and_then(|k| offscreen_textures.get(k))
+                            .and_then(|o| o.as_ref())
+                        {
                             if let Some(rgba) = read_fbo_rgba_scaled(
                                 state.backend.renderer(),
                                 &mut pipeline,
@@ -993,41 +1284,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .windows
                 .iter()
                 .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
+            let active_output = state
+                .displays
+                .get(state.active_display)
+                .map(|d| d.output.clone())
+                .unwrap_or_else(|| state.output.clone());
+            let mut display_views: Vec<Mat4> = Vec::with_capacity(state.displays.len());
+            for di in 0..state.displays.len() {
+                let size = state.displays[di].mode.size;
+                let (cp, cy, cpitch, cdist) = if di == state.active_display {
+                    (state.cam_pos, state.cam_yaw, state.cam_pitch, state.cam_dist)
+                } else {
+                    let c = state.displays[di].camera;
+                    (c.cam_pos, c.cam_yaw, c.cam_pitch, c.cam_dist)
+                };
+                display_views.push(compute_view_proj(size, cp, cy, cpitch, cdist, is_tty));
+            }
             // Only advance frame callbacks of surfaces that were actually
-            // presented (and visible). Sending them on skipped iterations or
-            // to hidden windows makes games/apps render ahead of the display
-            // at full CPU/GPU load and causes input lag.
+            // presented (and visible from at least one display camera).
             for win in &state.windows {
+                let visible = display_views
+                    .iter()
+                    .any(|d_vp| win.is_visible(*d_vp, elapsed_secs));
                 if !win.closing
                     && (win.is_fullscreen || !fullscreen_cover)
-                    && win.is_visible(vp, state.cam_dist, elapsed_secs)
+                    && visible
                 {
                     smithay::desktop::utils::send_frames_surface_tree(
                         win.surface.wl_surface(),
-                        &state.output,
+                        &active_output,
                         elapsed,
                         Some(Duration::ZERO),
-                        |_, _| Some(state.output.clone()),
+                        |_, _| Some(active_output.clone()),
                     );
                 }
             }
             for layer in &state.layers {
                 smithay::desktop::utils::send_frames_surface_tree(
                     layer.surface.wl_surface(),
-                    &state.output,
+                    &active_output,
                     elapsed,
                     Some(Duration::ZERO),
-                    |_, _| Some(state.output.clone()),
+                    |_, _| Some(active_output.clone()),
                 );
             }
             for popup in &state.popups {
                 if popup.visible {
                     smithay::desktop::utils::send_frames_surface_tree(
                         popup.surface.wl_surface(),
-                        &state.output,
+                        &active_output,
                         elapsed,
                         Some(Duration::ZERO),
-                        |_, _| Some(state.output.clone()),
+                        |_, _| Some(active_output.clone()),
                     );
                 }
             }
@@ -1040,7 +1348,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // dispatch instantly. On winit events are polled per iteration,
         // so lengthening the timeout there would add input latency.
         let dispatch_timeout = if state.backend.is_tty()
-            && (loop_idle || state.backend.waiting_for_vblank())
+            && (loop_idle || !state.backend.any_ready())
         {
             // VBlank/input events still wake calloop immediately; this only
             // stops the loop from spinning at config.fps while waiting.

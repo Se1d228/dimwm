@@ -29,9 +29,10 @@ use smithay::{
     utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
-use crate::ring::{self, RingView, CANVAS as RING_CANVAS};
+use crate::config::AudioServer;
+use crate::ring::{self, PanelView, PANEL_TEXTURE_H, PANEL_TEXTURE_W};
 use crate::scene::{
-    compute_popup_model, Layer3D, Popup3D, Window3D, QUAD_HALF_H, QUAD_HALF_W,
+    camera_eye, compute_popup_model, Layer3D, Popup3D, Window3D, QUAD_HALF_H, QUAD_HALF_W,
 };
 
 const HUD_W: i32 = 416;
@@ -84,7 +85,13 @@ pub(crate) struct ScreenRecorder {
 }
 
 impl ScreenRecorder {
-    pub fn start(w: i32, h: i32, fps: u32, record_audio: bool) -> Result<Self, String> {
+    pub fn start(
+        w: i32,
+        h: i32,
+        fps: u32,
+        record_audio: bool,
+        audio_server: AudioServer,
+    ) -> Result<Self, String> {
         let even_w = w & !1;
         let even_h = h & !1;
         if even_w <= 0 || even_h <= 0 {
@@ -105,13 +112,14 @@ impl ScreenRecorder {
         let final_path = vid_dir.join(&filename);
 
         let audio_device = if record_audio {
-            default_sink_monitor()
+            default_sink_monitor(audio_server)
         } else {
             None
         };
         if record_audio && audio_device.is_none() {
             eprintln!(
-                "[dimwm] recording audio requested, but no PulseAudio default sink monitor found"
+                "[dimwm] recording audio requested, but no default sink monitor found for {}",
+                audio_server.as_str()
             );
         }
         let want_audio = audio_device.is_some();
@@ -141,14 +149,14 @@ impl ScreenRecorder {
         let mut mux_audio = false;
         if want_audio {
             if let (Some(device), Some(ap)) = (audio_device.as_deref(), audio_path.as_ref()) {
-                match spawn_audio_capture(device, ap) {
+                match spawn_audio_capture(audio_server, device, ap) {
                     Ok(achild) => {
                         audio_pid = Some(achild.id());
                         audio_child = Some(achild);
                         mux_audio = true;
                     }
                     Err(e) => {
-                        eprintln!("[dimwm] failed to start parec audio capture: {e}");
+                        eprintln!("[dimwm] failed to start audio capture: {e}");
                         let _ = fs::remove_file(ap);
                     }
                 }
@@ -390,38 +398,118 @@ fn signal_pid(pid: Option<u32>, sig: i32) {
     }
 }
 
-fn default_sink_monitor() -> Option<String> {
-    let output = Command::new("pactl")
-        .args(["get-default-sink"])
-        .output()
+fn command_output_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if sink.is_empty() {
-        None
-    } else {
-        Some(format!("{sink}.monitor"))
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+fn default_sink_monitor(server: AudioServer) -> Option<String> {
+    match server {
+        AudioServer::PulseAudio => {
+            let out = command_output_timeout(
+                "pactl",
+                &["get-default-sink"],
+                Duration::from_millis(900),
+            )?;
+            let sink = out.trim().to_string();
+            if sink.is_empty() {
+                None
+            } else {
+                Some(format!("{sink}.monitor"))
+            }
+        }
+        AudioServer::PipeWire => {
+            // wpctl inspect gives the PipeWire node.name of the default sink;
+            // its monitor source is exposed as "<node.name>.monitor".
+            let out = command_output_timeout(
+                "wpctl",
+                &["inspect", "@DEFAULT_AUDIO_SINK@"],
+                Duration::from_millis(900),
+            )?;
+            for line in out.lines() {
+                if let Some((key, val)) = line.split_once('=') {
+                    let key = key.trim().trim_start_matches('*').trim();
+                    if key == "node.name" {
+                        let name = val.trim().trim_matches('"');
+                        if !name.is_empty() {
+                            return Some(format!("{name}.monitor"));
+                        }
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
-fn spawn_audio_capture(device: &str, path: &std::path::Path) -> Result<std::process::Child, String> {
+fn spawn_audio_capture(
+    server: AudioServer,
+    device: &str,
+    path: &std::path::Path,
+) -> Result<std::process::Child, String> {
     let file = fs::File::create(path).map_err(|e| format!("failed to create audio file: {e}"))?;
-    Command::new("parec")
-        .args([
-            "--raw",
-            "--format=s16le",
-            "--rate=48000",
-            "--channels=2",
-            "--latency-msec=50",
-            "-d",
-            device,
-        ])
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to spawn parec: {e}"))
+    match server {
+        AudioServer::PulseAudio => Command::new("parec")
+            .args([
+                "--raw",
+                "--format=s16le",
+                "--rate=48000",
+                "--channels=2",
+                "--latency-msec=50",
+                "-d",
+                device,
+            ])
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn parec: {e}")),
+        AudioServer::PipeWire => Command::new("pw-record")
+            .args([
+                "--raw",
+                "--format=s16",
+                "--rate=48000",
+                "--channels=2",
+                "--latency=50ms",
+                "--target",
+                device,
+                "-",
+            ])
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn pw-record: {e}")),
+    }
 }
 
 fn spawn_recorder_ffmpeg(
@@ -709,6 +797,8 @@ pub(crate) fn glyph_8x8(ch: char) -> [u8; 8] {
         ']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
         '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
         '~' => [0x00, 0x32, 0x4C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '<' => [0x10, 0x30, 0x60, 0xC0, 0x60, 0x30, 0x10, 0x00],
+        '>' => [0x08, 0x0C, 0x06, 0x03, 0x06, 0x0C, 0x08, 0x00],
         _ => [0x00; 8],
     }
 }
@@ -765,6 +855,9 @@ pub(crate) enum HudState {
         w: u32,
         h: u32,
     },
+    Display {
+        text: String,
+    },
 }
 
 fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
@@ -775,7 +868,9 @@ fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
     let border_col: [u8; 3] = match state {
         HudState::Recording { paused: false, .. } => [245, 169, 184],
         HudState::Recording { paused: true, .. } => [91, 206, 250],
-        HudState::Saved { .. } | HudState::Screenshot { .. } => [158, 230, 250],
+        HudState::Saved { .. } | HudState::Screenshot { .. } | HudState::Display { .. } => {
+            [158, 230, 250]
+        }
     };
 
     let half_w = w as f32 * 0.5;
@@ -873,6 +968,10 @@ fn rasterize_hud_rgba(state: &HudState) -> Vec<u8> {
             draw_text_rgba(&mut buf, w, h, 18, 15, 2, "SAVED", [158, 230, 250, 255]);
             let path_line = format!("~/Pictures/{filename} {shot_w}x{shot_h}");
             draw_text_rgba(&mut buf, w, h, 18, 46, 1, &path_line, [245, 245, 255, 240]);
+        }
+        HudState::Display { text } => {
+            draw_text_rgba(&mut buf, w, h, 18, 15, 2, "DISPLAY SWITCHED", [158, 230, 250, 255]);
+            draw_text_rgba(&mut buf, w, h, 18, 46, 1, text, [245, 245, 255, 240]);
         }
     }
 
@@ -1022,9 +1121,9 @@ pub(crate) struct Gl3dPipeline {
     bg_fbo_attached_tex: Option<u32>,
     hud_tex: glow::Texture,
     hud_cached: Option<HudState>,
-    ring_tex: glow::Texture,
-    ring_cached_serial: Option<u64>,
-    ring_uploaded_used: i32,
+    panel_tex: glow::Texture,
+    panel_cached_serial: Option<u64>,
+    panel_uploaded_size: (i32, i32),
     region_tex: glow::Texture,
     /// `(sel_w, sel_h, dragging, label_w, label_h)` last uploaded to `region_tex`.
     region_cached: Option<(i32, i32, bool, i32, i32)>,
@@ -1353,23 +1452,23 @@ impl Gl3dPipeline {
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
 
-        let ring_tex = gl.create_texture().unwrap();
-        gl.bind_texture(glow::TEXTURE_2D, Some(ring_tex));
+        let panel_tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(panel_tex));
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        let ring_empty = vec![0u8; (RING_CANVAS * RING_CANVAS * 4) as usize];
+        let panel_empty = vec![0u8; (PANEL_TEXTURE_W * PANEL_TEXTURE_H * 4) as usize];
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
             glow::RGBA as i32,
-            RING_CANVAS,
-            RING_CANVAS,
+            PANEL_TEXTURE_W,
+            PANEL_TEXTURE_H,
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&ring_empty)),
+            glow::PixelUnpackData::Slice(Some(&panel_empty)),
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -1429,9 +1528,9 @@ impl Gl3dPipeline {
             bg_fbo_attached_tex: None,
             hud_tex,
             hud_cached: None,
-            ring_tex,
-            ring_cached_serial: None,
-            ring_uploaded_used: 0,
+            panel_tex,
+            panel_cached_serial: None,
+            panel_uploaded_size: (0, 0),
             region_tex,
             region_cached: None,
             capture_fbo,
@@ -1809,14 +1908,17 @@ impl Gl3dPipeline {
         }
     }
 
-    /// Ring menu overlay: dim scrim + CPU-rasterized radial menu centered on
-    /// the output. Drawn into the presented frame before `frame.finish()`
-    /// (like the HUD) so it is not part of offscreen screenshots/recordings.
-    pub fn render_ring_menu(
+    /// Floating 3D panel drawn into the presented frame using a world-space
+    /// model/view-projection matrix (so it follows the camera, wobbles and
+    /// lives in 3D instead of being a static screen overlay).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_panel(
         &mut self,
         gl: &glow::Context,
         serial: u64,
-        view: &RingView,
+        view: &PanelView,
+        vp: Mat4,
+        model: Mat4,
         win_size: Size<i32, Physical>,
         is_tty: bool,
         cursor_pos: (f64, f64),
@@ -1824,13 +1926,14 @@ impl Gl3dPipeline {
         if win_size.w <= 0 || win_size.h <= 0 {
             return;
         }
-        let used = view.layout.used.clamp(1, RING_CANVAS);
-        let needs_upload = self.ring_cached_serial != Some(serial)
-            || self.ring_uploaded_used != used;
+        let pw = view.panel_w.clamp(1, PANEL_TEXTURE_W);
+        let ph = view.panel_h.clamp(1, PANEL_TEXTURE_H);
+        let needs_upload = self.panel_cached_serial != Some(serial)
+            || self.panel_uploaded_size != (pw, ph);
         let rgba = if needs_upload {
             let buf = ring::rasterize(view);
-            self.ring_cached_serial = Some(serial);
-            self.ring_uploaded_used = used;
+            self.panel_cached_serial = Some(serial);
+            self.panel_uploaded_size = (pw, ph);
             Some(buf)
         } else {
             None
@@ -1854,9 +1957,7 @@ impl Gl3dPipeline {
                 Vec3::new(ndc_x, ndc_y, 0.0),
             )
         };
-
-        let (left, top, scale) = ring::overlay_rect(used, win_size.w, win_size.h);
-        let disp = used as f32 * scale;
+        let mvp = vp * model;
 
         unsafe {
             gl.disable(glow::SCISSOR_TEST);
@@ -1891,7 +1992,7 @@ impl Gl3dPipeline {
             gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
 
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.ring_tex));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.panel_tex));
             if let Some(ref bytes) = rgba {
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 gl.tex_sub_image_2d(
@@ -1899,20 +2000,20 @@ impl Gl3dPipeline {
                     0,
                     0,
                     0,
-                    used,
-                    used,
+                    pw,
+                    ph,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(bytes)),
                 );
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             }
+            if let Some(ref loc) = self.u_flip_v {
+                // CPU-rasterized top row at v=0 drawn in world space.
+                gl.uniform_1_f32(Some(loc), 1.0);
+            }
             if let Some(ref loc) = self.u_mvp {
-                gl.uniform_matrix_4_f32_slice(
-                    Some(loc),
-                    false,
-                    &quad_mvp(left, top, disp, disp).to_cols_array(),
-                );
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &mvp.to_cols_array());
             }
             if let Some(ref loc) = self.u_mode {
                 gl.uniform_1_i32(Some(loc), 3);
@@ -1924,14 +2025,19 @@ impl Gl3dPipeline {
                 gl.uniform_1_f32(Some(loc), 1.0);
             }
             if let Some(ref loc) = self.u_uv_rect {
-                let frac = used as f32 / RING_CANVAS as f32;
-                gl.uniform_4_f32_slice(Some(loc), &[0.0, 0.0, frac, frac]);
+                gl.uniform_4_f32_slice(
+                    Some(loc),
+                    &[
+                        0.0,
+                        0.0,
+                        pw as f32 / PANEL_TEXTURE_W as f32,
+                        ph as f32 / PANEL_TEXTURE_H as f32,
+                    ],
+                );
             }
             gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
 
             if is_tty {
-                // The composited cursor lives in the offscreen texture, so
-                // it is covered by the overlay; redraw it on top.
                 let ndc_x = (2.0 * cursor_pos.0 as f32 / win_size.w as f32) - 1.0;
                 let ndc_y = y_sign * ((2.0 * cursor_pos.1 as f32 / win_size.h as f32) - 1.0);
                 let cursor_r = 9.0_f32;
@@ -1946,11 +2052,7 @@ impl Gl3dPipeline {
                     Vec3::new(ndc_x, ndc_y, 0.0),
                 );
                 if let Some(ref loc) = self.u_mvp {
-                    gl.uniform_matrix_4_f32_slice(
-                        Some(loc),
-                        false,
-                        &cursor_mvp.to_cols_array(),
-                    );
+                    gl.uniform_matrix_4_f32_slice(Some(loc), false, &cursor_mvp.to_cols_array());
                 }
                 if let Some(ref loc) = self.u_mode {
                     gl.uniform_1_i32(Some(loc), 2);
@@ -2379,6 +2481,9 @@ pub(crate) fn render_3d_offscreen(
     win_size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let buf_size: Size<i32, BufferCoord> = (win_size.w, win_size.h).into();
+    // Zoom moves the view eye, not the windows, so all displays share one
+    // world geometry. HUD layers stay anchored to this display's eye.
+    let eye = camera_eye(cam_pos, cam_yaw, cam_pitch, cam_dist);
     let mut draw_calls = Vec::with_capacity(windows.len() + popups.len() + layers.len());
     // A theater-fullscreen window covers the whole viewport; while it is on
     // screen we can skip the expensive animated background shader and any
@@ -2399,7 +2504,7 @@ pub(crate) fn render_3d_offscreen(
             continue;
         }
         let alpha = win.alpha();
-        let (world_pos, rot, scale) = win.transform_parts(cam_dist, elapsed_secs);
+        let (world_pos, rot, scale) = win.transform_parts(elapsed_secs);
         let model = Mat4::from_scale_rotation_translation(scale, rot, world_pos);
         let mvp = vp * model;
 
@@ -2435,7 +2540,7 @@ pub(crate) fn render_3d_offscreen(
         };
 
         draw_calls.push(DrawCall {
-            sort_depth: (world_pos - cam_pos).length(),
+            sort_depth: (world_pos - eye).length(),
             tex_id: tex_id.and_then(std::num::NonZeroU32::new),
             mvp,
             alpha,
@@ -2458,10 +2563,9 @@ pub(crate) fn render_3d_offscreen(
                 windows,
                 layers,
                 focused_idx,
-                cam_pos,
+                eye,
                 cam_yaw,
                 cam_pitch,
-                cam_dist,
                 elapsed_secs,
             ) {
                 Some((model, _, _)) => {
@@ -2507,10 +2611,9 @@ pub(crate) fn render_3d_offscreen(
             windows,
             layers,
             focused_idx,
-            cam_pos,
+            eye,
             cam_yaw,
             cam_pitch,
-            cam_dist,
             elapsed_secs,
         ) {
             let alpha = popups[p_idx].spawn_t.clamp(0.0, 1.0);
@@ -2541,7 +2644,7 @@ pub(crate) fn render_3d_offscreen(
         // (rare) case of a degenerate/off-screen stack position; the
         // model uses last frame's scale, which the 25% frustum margin
         // in quad_visible absorbs.
-        if !quad_visible(vp * layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i)) {
+        if !quad_visible(vp * layer.model_matrix(eye, cam_yaw, cam_pitch, i)) {
             continue;
         }
         let surf = layer.surface.wl_surface().clone();
@@ -2562,7 +2665,7 @@ pub(crate) fn render_3d_offscreen(
         if let Some((id, sz, _orig)) = rendered {
             layer.tex_logical_size = (sz.w as f64, sz.h as f64);
             layer.update_size(sz.w, sz.h);
-            let model = layer.model_matrix(cam_pos, cam_yaw, cam_pitch, i);
+            let model = layer.model_matrix(eye, cam_yaw, cam_pitch, i);
             draw_calls.push(DrawCall {
                 sort_depth: 1.5,
                 tex_id: std::num::NonZeroU32::new(id),

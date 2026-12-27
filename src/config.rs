@@ -1,6 +1,109 @@
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use smithay::input::keyboard::{keysyms, Keysym, ModifiersState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl PanelSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PanelSide::Top => "top",
+            PanelSide::Right => "right",
+            PanelSide::Bottom => "bottom",
+            PanelSide::Left => "left",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "right" => PanelSide::Right,
+            "bottom" => PanelSide::Bottom,
+            "left" => PanelSide::Left,
+            _ => PanelSide::Top,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelWidthMode {
+    Fixed,
+    FitContent,
+    WholeScreen,
+}
+
+impl PanelWidthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PanelWidthMode::Fixed => "fixed",
+            PanelWidthMode::FitContent => "fit_content",
+            PanelWidthMode::WholeScreen => "whole_screen",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().replace(' ', "_").as_str() {
+            "fit" | "fit_content" | "content" | "auto" => PanelWidthMode::FitContent,
+            "whole" | "whole_screen" | "full" | "full_screen" | "screen" => {
+                PanelWidthMode::WholeScreen
+            }
+            _ => PanelWidthMode::Fixed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioServer {
+    PulseAudio,
+    PipeWire,
+}
+
+impl AudioServer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioServer::PulseAudio => "pulseaudio",
+            AudioServer::PipeWire => "pipewire",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pulseaudio" | "pulse" | "pactl" | "pa" => AudioServer::PulseAudio,
+            _ => AudioServer::PipeWire,
+        }
+    }
+    pub fn code(self) -> u8 {
+        match self {
+            AudioServer::PulseAudio => 0,
+            AudioServer::PipeWire => 1,
+        }
+    }
+    pub fn from_code(code: u8) -> Self {
+        if code == 0 {
+            AudioServer::PulseAudio
+        } else {
+            AudioServer::PipeWire
+        }
+    }
+}
+
+pub(crate) const PANEL_ELEMENTS: &[&str] = &[
+    "launcher",
+    "clock",
+    "tray",
+    "network",
+    "audio",
+    "brightness",
+    "battery",
+    "apps",
+    "settings",
+];
+
+pub(crate) fn default_panel_elements() -> Vec<String> {
+    PANEL_ELEMENTS.iter().map(|s| s.to_string()).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainMod {
@@ -34,6 +137,9 @@ pub(crate) enum Action {
     ReloadConfig,
     RingMenu,
     Overview,
+    SettingsMenu,
+    DisplayNext,
+    DisplayPrev,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -154,6 +260,26 @@ pub(crate) struct MouseBind {
     pub action: MouseAction,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OutputConfig {
+    /// Selected resolution [width, height]; None = automatic/default mode.
+    pub resolution: Option<(i32, i32)>,
+    /// Preferred refresh rate in Hz; None = best available for the resolution.
+    pub refresh: Option<u32>,
+    /// Per-output DRM max bpc: 0 = driver auto, otherwise bits (default 8).
+    pub color_depth: u32,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            resolution: None,
+            refresh: None,
+            color_depth: 8,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Config {
     pub main_mod: MainMod,
@@ -176,6 +302,20 @@ pub(crate) struct Config {
     /// Recording framerate; 0 follows the compositor fps capped at 60.
     pub record_fps: u32,
     pub record_audio: bool,
+    pub panel_side: PanelSide,
+    pub panel_width_mode: PanelWidthMode,
+    pub panel_width: i32,
+    /// Length of the vertical panel (used for left/right sides; horizontal
+    /// panels derive their height from content).
+    pub panel_height: i32,
+    pub panel_opacity: f32,
+    pub panel_accent: [f32; 3],
+    pub panel_bg: [f32; 3],
+    pub panel_elements: Vec<String>,
+    /// Per-connector overrides keyed by DRM connector name (e.g. "eDP-1", "HDMI-A-1").
+    pub outputs: BTreeMap<String, OutputConfig>,
+    /// Audio backend for volume/mute controls and recording.
+    pub audio_server: AudioServer,
 }
 
 impl Default for Config {
@@ -305,6 +445,10 @@ bg_shader_scale = 0.25
 # Solid fallback background color when bg_shader = "none"
 bg_color = "#101018"
 
+# Audio backend for volume/mute controls and recording: pulseaudio | pipewire
+# pulseaudio uses pactl/parec, pipewire uses wpctl/pw-record.
+audioserver = "pipewire"
+
 # Commands launched once when dimwm starts.
 # Repeat the key for several commands, or use a list:
 #   autostart = ["waybar", "mako"]
@@ -318,6 +462,26 @@ autostart = []
 record_resolution = [0, 0]
 record_fps = 0
 record_audio = true
+
+# Floating 3D panel (replaces the old radial menu).
+# panel_side: top | right | bottom | left
+# panel_width_mode: fixed | fit_content | whole_screen (whole_screen spans the output edge)
+# panel_width: panel width (thickness on left/right sides) in pixels (300..2500)
+# panel_elements: order/visibility of panel elements:
+#   launcher, clock, tray, network, audio, brightness, battery, apps, settings
+panel_side = "top"
+panel_width_mode = "fixed"
+panel_width = 760
+panel_opacity = 0.94
+panel_accent = "#9ee6fa"
+panel_bg = "#11141f"
+panel_elements = ["launcher", "clock", "tray", "network", "audio", "brightness", "battery", "apps", "settings"]
+
+# Per-display output settings (connector names match /sys/class/drm):
+# [output."eDP-1"]
+# resolution = [1920, 1080]
+# refresh = 60
+# color_depth = 8   # DRM max bpc; 8 = force 8-bit, 0 = driver/EDID auto
 
 # 3D mouse bindings: mouse_bind = MODS, BUTTON, ACTION
 # Buttons: none, lmb, rmb, mmb, side1, side2
@@ -346,7 +510,8 @@ mouse_bind = Mod + C, none, rotate_z
 #   resize_up, resize_down, resize_left, resize_right,
 #   zoom_in, zoom_out, reset_view,
 #   fullscreen, stretch_screen, snap_tile,
-#   ring_menu, overview, volume_up, volume_down, volume_mute,
+#   ring_menu, panel_menu, overview, settings_menu, display_next, display_prev,
+#   volume_up, volume_down, volume_mute,
 #   brightness_up, brightness_down,
 #   move_window_left, move_window_right, move_window_up, move_window_down,
 #   move_window_forward, move_window_back,
@@ -374,8 +539,11 @@ bind = Mod + Shift, Right, resize_right
 bind = Mod, equal, zoom_in
 bind = Mod, minus, zoom_out
 bind = Mod, 0, reset_view
-bind = Mod + Alt, Space, ring_menu
+bind = Mod + Alt, Space, panel_menu
 bind = Mod, O, overview
+bind = Mod + Alt, S, settings_menu
+bind = Mod + Alt, Tab, display_next
+bind = Mod + Alt + Shift, Tab, display_prev
 bind = None, XF86AudioRaiseVolume, volume_up
 bind = None, XF86AudioLowerVolume, volume_down
 bind = None, XF86AudioMute, volume_mute
@@ -418,8 +586,11 @@ fn default_binds() -> Vec<Keybind> {
         ("Mod", "equal", "zoom_in"),
         ("Mod", "minus", "zoom_out"),
         ("Mod", "0", "reset_view"),
-        ("Mod + Alt", "Space", "ring_menu"),
+        ("Mod + Alt", "Space", "panel_menu"),
         ("Mod", "O", "overview"),
+        ("Mod + Alt", "S", "settings_menu"),
+        ("Mod + Alt", "Tab", "display_next"),
+        ("Mod + Alt + Shift", "Tab", "display_prev"),
         ("None", "XF86AudioRaiseVolume", "volume_up"),
         ("None", "XF86AudioLowerVolume", "volume_down"),
         ("None", "XF86AudioMute", "volume_mute"),
@@ -539,6 +710,27 @@ fn root_has_key(content: &str, wanted: &str) -> bool {
     false
 }
 
+fn remove_root_keys(content: &str, keys: &[&str]) -> String {
+    let mut out = String::new();
+    let mut in_table = false;
+    for line in content.lines() {
+        let trimmed = strip_comment(line).trim();
+        if trimmed.starts_with('[') {
+            in_table = true;
+        } else if !in_table {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let k = k.trim();
+                if keys.iter().any(|key| k == *key) {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn has_table(content: &str, wanted: &str) -> bool {
     content.lines().any(|line| {
         let t = strip_comment(line).trim();
@@ -594,6 +786,37 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
                 .to_string(),
         );
     }
+    if !root_has_key(existing, "panel_side") && !root_has_key(existing, "panel_width") {
+        additions.push(
+            "# Floating 3D panel\n\
+             panel_side = \"top\"\n\
+             panel_width_mode = \"fixed\"\n\
+             panel_width = 760\n\
+             panel_height = 640\n\
+             panel_opacity = 0.94\n\
+             panel_accent = \"#9ee6fa\"\n\
+             panel_bg = \"#11141f\"\n\
+             panel_elements = [\"launcher\", \"clock\", \"tray\", \"network\", \"audio\", \"brightness\", \"battery\", \"apps\", \"settings\"]"
+                .to_string(),
+        );
+    }
+    if !root_has_key(existing, "panel_height") {
+        additions.push(
+            "# Vertical panel length along the screen edge (left/right sides)
+panel_height = 640"
+                .to_string(),
+        );
+    }
+    if !root_has_key(existing, "audioserver")
+        && !root_has_key(existing, "audio_server")
+        && !root_has_key(existing, "audio_backend")
+        && !root_has_key(existing, "audio_system")
+    {
+        additions.push(
+            "# Audio backend for volume/mute controls and recording: pulseaudio | pipewire\naudioserver = \"pipewire\""
+                .to_string(),
+        );
+    }
     // Configs generated before the region-screenshot UI existed have no
     // Mod+P bind (and any explicit bind list replaces the defaults), so
     // add it when no bind line mentions the action. The actions comment
@@ -616,10 +839,14 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
     let has_ring_bind = existing.lines().any(|line| {
         let l = strip_comment(line).trim().to_ascii_lowercase();
         l.starts_with("bind")
-            && (l.contains("ring_menu") || l.contains("ringmenu") || l.contains("radial_menu"))
+            && (l.contains("ring_menu")
+                || l.contains("ringmenu")
+                || l.contains("radial_menu")
+                || l.contains("panel_menu"))
     });
     if has_bind_lines && !has_ring_bind {
-        additions.push("bind = Mod + Alt, Space, ring_menu".to_string());
+        additions.push("bind = Mod + Alt, Space, panel_menu
+bind = Mod + Alt, S, settings_menu".to_string());
     }
     let has_overview_bind = existing.lines().any(|line| {
         let l = strip_comment(line).trim().to_ascii_lowercase();
@@ -638,6 +865,9 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
             })
         };
         let media_binds = [
+            ("settings_menu", "bind = Mod + Alt, S, settings_menu"),
+            ("display_next", "bind = Mod + Alt, Tab, display_next"),
+            ("display_prev", "bind = Mod + Alt + Shift, Tab, display_prev"),
             ("volume_up", "bind = None, XF86AudioRaiseVolume, volume_up"),
             ("volume_down", "bind = None, XF86AudioLowerVolume, volume_down"),
             ("volume_mute", "bind = None, XF86AudioMute, volume_mute"),
@@ -671,11 +901,16 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
                 .to_string(),
         );
     }
-    if additions.is_empty() {
-        return;
+    let mut updated = if additions.is_empty() {
+        existing.to_string()
+    } else {
+        insert_root_additions(existing, &additions.join("\n"))
+    };
+    // Global color depth was removed in favour of per-display [output] settings.
+    updated = remove_root_keys(&updated, &["color_depth", "output_color_depth"]);
+    if updated != existing {
+        let _ = fs::write(path, updated);
     }
-    let updated = insert_root_additions(existing, &additions.join("\n"));
-    let _ = fs::write(path, updated);
 }
 
 #[derive(Default)]
@@ -697,6 +932,7 @@ struct MouseBindDraft {
 enum TableDraft {
     Bind(BindDraft),
     MouseBind(MouseBindDraft),
+    Output(String, OutputConfig),
 }
 
 fn bind_from_draft(draft: BindDraft) -> Option<Keybind> {
@@ -735,6 +971,7 @@ fn flush_table_draft(
     draft: &mut Option<TableDraft>,
     parsed_binds: &mut Vec<Keybind>,
     parsed_mouse_binds: &mut Vec<MouseBind>,
+    parsed_outputs: &mut BTreeMap<String, OutputConfig>,
 ) {
     match draft.take() {
         Some(TableDraft::Bind(d)) => {
@@ -747,8 +984,29 @@ fn flush_table_draft(
                 parsed_mouse_binds.push(bind);
             }
         }
+        Some(TableDraft::Output(name, cfg)) => {
+            parsed_outputs.insert(name, cfg);
+        }
         None => {}
     }
+}
+
+fn parse_output_section_name(header: &str) -> Option<String> {
+    let t = header.trim();
+    if !t.starts_with('[') || !t.ends_with(']') || t.starts_with("[[") {
+        return None;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    for prefix in ["output.", "display."] {
+        if inner.len() > prefix.len() && inner[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = unquote(inner[prefix.len()..].trim());
+            let rest = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_binds(binds: &mut [Keybind], mouse_binds: &mut [MouseBind], main_mod: MainMod) {
@@ -764,6 +1022,7 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
     let mut cfg = Config::default_config_base();
     let mut parsed_binds = Vec::new();
     let mut parsed_mouse_binds = Vec::new();
+    let mut parsed_outputs: BTreeMap<String, OutputConfig> = BTreeMap::new();
     let mut binds_specified = false;
     let mut mouse_binds_specified = false;
     let mut custom_shader_path: Option<String> = None;
@@ -792,7 +1051,7 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
         }
 
         if line.starts_with("[[") && line.ends_with("]]") && line.len() >= 4 {
-            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds, &mut parsed_outputs);
             let table_name = line[2..line.len() - 2].trim();
             if table_name.eq_ignore_ascii_case("bind") {
                 binds_specified = true;
@@ -804,7 +1063,10 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+            flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds, &mut parsed_outputs);
+            if let Some(name) = parse_output_section_name(line) {
+                draft = Some(TableDraft::Output(name, OutputConfig::default()));
+            }
             continue;
         }
 
@@ -829,6 +1091,28 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
                     "button" | "mouse_button" => d.button = Some(unquoted.to_string()),
                     "action" => d.action = Some(unquoted.to_string()),
                     "key" | "extra_key" => d.key = Some(unquoted.to_string()),
+                    _ => {}
+                },
+                TableDraft::Output(_, d) => match key {
+                    "resolution" | "mode" | "size" => {
+                        if let Some((w, h)) = parse_int_pair(unquoted) {
+                            if w >= 320 && h >= 240 {
+                                d.resolution = Some((w, h));
+                            }
+                        }
+                    }
+                    "refresh" | "refresh_rate" | "hz" => {
+                        if let Ok(n) = unquoted.trim().parse::<u32>() {
+                            if n > 0 {
+                                d.refresh = Some(n.clamp(24, 500));
+                            }
+                        }
+                    }
+                    "color_depth" | "output_color_depth" | "bpc" => {
+                        if let Ok(n) = unquoted.trim().parse::<u32>() {
+                            d.color_depth = if n == 0 { 0 } else { n.clamp(6, 16) };
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -901,6 +1185,53 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
                     }
                 }
             }
+            "audioserver" | "audio_server" | "audio_backend" | "audio_system" => {
+                cfg.audio_server = AudioServer::parse(unquoted);
+            }
+            "panel_side" => {
+                cfg.panel_side = PanelSide::parse(unquoted);
+            }
+            "panel_width_mode" | "panel_width_auto" => {
+                cfg.panel_width_mode = PanelWidthMode::parse(unquoted);
+            }
+            "panel_width" => {
+                if let Ok(n) = unquoted.parse::<i32>() {
+                    cfg.panel_width = n.clamp(300, 2500);
+                }
+            }
+            "panel_height" => {
+                if let Ok(n) = unquoted.parse::<i32>() {
+                    cfg.panel_height = n.clamp(120, 2500);
+                }
+            }
+            "panel_opacity" => {
+                if let Ok(n) = unquoted.parse::<f32>() {
+                    if n.is_finite() {
+                        cfg.panel_opacity = n.clamp(0.25, 1.0);
+                    }
+                }
+            }
+            "panel_accent" => {
+                if let Some(rgb) = parse_color(unquoted) {
+                    cfg.panel_accent = rgb;
+                }
+            }
+            "panel_bg" => {
+                if let Some(rgb) = parse_color(unquoted) {
+                    cfg.panel_bg = rgb;
+                }
+            }
+            "panel_elements" => {
+                let is_list = val.trim_start().starts_with('[');
+                let elems: Vec<String> = parse_string_list(val)
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| PANEL_ELEMENTS.contains(&s.as_str()))
+                    .collect();
+                if is_list || !elems.is_empty() {
+                    cfg.panel_elements = elems;
+                }
+            }
             "record_resolution" | "record_size" | "recording_resolution" => {
                 if let Some((w, h)) = parse_int_pair(unquoted) {
                     if w <= 0 || h <= 0 {
@@ -954,7 +1285,7 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
             _ => {}
         }
     }
-    flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds);
+    flush_table_draft(&mut draft, &mut parsed_binds, &mut parsed_mouse_binds, &mut parsed_outputs);
 
     if binds_specified {
         cfg.binds = parsed_binds;
@@ -966,6 +1297,7 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
     } else {
         cfg.mouse_binds = default_mouse_binds();
     }
+    cfg.outputs = parsed_outputs;
     resolve_binds(&mut cfg.binds, &mut cfg.mouse_binds, cfg.main_mod);
 
     if let Some(sh) = custom_shader_path {
@@ -1012,6 +1344,16 @@ impl Config {
             record_resolution: (0, 0),
             record_fps: 0,
             record_audio: true,
+            panel_side: PanelSide::Top,
+            panel_width_mode: PanelWidthMode::Fixed,
+            panel_width: 760,
+            panel_height: 640,
+            panel_opacity: 0.94,
+            panel_accent: [0.62, 0.90, 0.98],
+            panel_bg: [0.066, 0.078, 0.118],
+            panel_elements: default_panel_elements(),
+            outputs: BTreeMap::new(),
+            audio_server: AudioServer::PipeWire,
         }
     }
 
@@ -1135,6 +1477,330 @@ fn parse_string_list(raw: &str) -> Vec<String> {
     } else {
         vec![single.to_string()]
     }
+}
+
+fn color_hex(c: [f32; 3]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8
+    )
+}
+
+fn set_root_keys(content: &str, updates: &[(String, String)]) -> String {
+    let mut found = vec![false; updates.len()];
+    let mut out = String::new();
+    let mut in_table = false;
+    let mut inserted = false;
+    let missing = |found: &[bool], updates: &[(String, String)]| -> String {
+        updates
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !found[*i])
+            .map(|(_, (k, v))| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for line in content.lines() {
+        let trimmed = strip_comment(line).trim();
+        if trimmed.starts_with('[') {
+            if !in_table && !inserted {
+                let add = missing(&found, updates);
+                if !add.is_empty() {
+                    out.push_str(&add);
+                    out.push('\n');
+                }
+                inserted = true;
+            }
+            in_table = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if !in_table {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if let Some(idx) = updates.iter().position(|(key, _)| key == k.trim()) {
+                    out.push_str(&updates[idx].0);
+                    out.push_str(" = ");
+                    out.push_str(&updates[idx].1);
+                    out.push('\n');
+                    found[idx] = true;
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !inserted {
+        let add = missing(&found, updates);
+        if !add.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&add);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(crate) fn save_panel_settings(cfg: &Config) -> bool {
+    let path = config_dir().join("config.toml");
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let elems = cfg
+        .panel_elements
+        .iter()
+        .map(|e| format!("\"{}\"", e.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let updates = vec![
+        (
+            "panel_side".to_string(),
+            format!("\"{}\"", cfg.panel_side.as_str()),
+        ),
+        (
+            "panel_width_mode".to_string(),
+            format!("\"{}\"", cfg.panel_width_mode.as_str()),
+        ),
+        ("panel_width".to_string(), cfg.panel_width.to_string()),
+        ("panel_height".to_string(), cfg.panel_height.to_string()),
+        (
+            "panel_opacity".to_string(),
+            format!("{:.2}", cfg.panel_opacity),
+        ),
+        (
+            "panel_accent".to_string(),
+            format!("\"{}\"", color_hex(cfg.panel_accent)),
+        ),
+        (
+            "panel_bg".to_string(),
+            format!("\"{}\"", color_hex(cfg.panel_bg)),
+        ),
+        ("panel_elements".to_string(), format!("[{elems}]")),
+        (
+            "audioserver".to_string(),
+            format!("\"{}\"", cfg.audio_server.as_str()),
+        ),
+    ];
+    let updated = set_root_keys(&existing, &updates);
+    fs::write(path, updated).is_ok()
+}
+
+fn format_output_section(id: &str, cfg: &OutputConfig) -> Option<String> {
+    let mut keys = Vec::new();
+    if let Some((w, h)) = cfg.resolution {
+        keys.push(format!("resolution = [{w}, {h}]"));
+    }
+    if let Some(hz) = cfg.refresh {
+        keys.push(format!("refresh = {hz}"));
+    }
+    if cfg.color_depth != 8 || !keys.is_empty() {
+        keys.push(format!("color_depth = {}", cfg.color_depth));
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let name = id.replace('"', "");
+    let mut out = format!("[output.\"{name}\"]\n");
+    for key in keys {
+        out.push_str(&key);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn set_output_section(content: &str, id: &str, cfg: &OutputConfig) -> String {
+    let wanted = id.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut skipping = false;
+    let mut wrote = false;
+    for line in content.lines() {
+        let trimmed = strip_comment(line).trim();
+        if trimmed.starts_with('[') {
+            if skipping {
+                skipping = false;
+            }
+            if let Some(name) = parse_output_section_name(trimmed) {
+                if name.to_ascii_lowercase() == wanted {
+                    skipping = true;
+                    if !wrote {
+                        if let Some(sec) = format_output_section(id, cfg) {
+                            out.push_str(&sec);
+                        }
+                        wrote = true;
+                    }
+                    continue;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if skipping {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !wrote {
+        if let Some(sec) = format_output_section(id, cfg) {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&sec);
+        }
+    }
+    out
+}
+
+/// Persist one display's settings section into config.toml.
+pub(crate) fn save_output_settings(cfg: &Config, id: &str) -> bool {
+    let path = config_dir().join("config.toml");
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let out_cfg = cfg.outputs.get(id).cloned().unwrap_or_default();
+    let updated = set_output_section(&existing, id, &out_cfg);
+    fs::write(path, updated).is_ok()
+}
+
+pub(crate) fn action_config_text(action: &Action) -> String {
+    match action {
+        Action::Exec(cmd) => format!("exec {cmd}"),
+        Action::Screenshot => "screenshot".into(),
+        Action::RegionScreenshot => "regionscreenshot".into(),
+        Action::ToggleRecord => "toggle_record".into(),
+        Action::PauseRecord => "pause_record".into(),
+        Action::CloseWindow => "close".into(),
+        Action::FocusNext => "focus_next".into(),
+        Action::FocusPrev => "focus_prev".into(),
+        Action::YawLeft => "yaw_left".into(),
+        Action::YawRight => "yaw_right".into(),
+        Action::ResizeUp => "resize_up".into(),
+        Action::ResizeDown => "resize_down".into(),
+        Action::ResizeLeft => "resize_left".into(),
+        Action::ResizeRight => "resize_right".into(),
+        Action::ZoomIn => "zoom_in".into(),
+        Action::ZoomOut => "zoom_out".into(),
+        Action::ResetView => "reset_view".into(),
+        Action::Fullscreen => "fullscreen".into(),
+        Action::StretchScreen => "stretch_screen".into(),
+        Action::SnapTile => "snap_tile".into(),
+        Action::ReloadConfig => "reload_config".into(),
+        Action::RingMenu => "panel_menu".into(),
+        Action::Overview => "overview".into(),
+        Action::SettingsMenu => "settings_menu".into(),
+        Action::DisplayNext => "display_next".into(),
+        Action::DisplayPrev => "display_prev".into(),
+        Action::VolumeUp => "volume_up".into(),
+        Action::VolumeDown => "volume_down".into(),
+        Action::VolumeMute => "volume_mute".into(),
+        Action::BrightnessUp => "brightness_up".into(),
+        Action::BrightnessDown => "brightness_down".into(),
+        Action::MoveWindowLeft => "move_window_left".into(),
+        Action::MoveWindowRight => "move_window_right".into(),
+        Action::MoveWindowUp => "move_window_up".into(),
+        Action::MoveWindowDown => "move_window_down".into(),
+        Action::MoveWindowForward => "move_window_forward".into(),
+        Action::MoveWindowBack => "move_window_back".into(),
+        Action::Exit => "exit".into(),
+    }
+}
+
+fn bind_mods_str(b: &Keybind, main_mod: MainMod) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let uses_main = match main_mod {
+        MainMod::Super => b.mods.logo,
+        MainMod::Alt => b.mods.alt,
+        MainMod::Ctrl => b.mods.ctrl,
+    };
+    if uses_main {
+        parts.push("Mod");
+    }
+    if b.mods.logo && !(uses_main && main_mod == MainMod::Super) {
+        parts.push("Super");
+    }
+    if b.mods.ctrl && !(uses_main && main_mod == MainMod::Ctrl) {
+        parts.push("Ctrl");
+    }
+    if b.mods.alt && !(uses_main && main_mod == MainMod::Alt) {
+        parts.push("Alt");
+    }
+    if b.mods.shift {
+        parts.push("Shift");
+    }
+    if parts.is_empty() {
+        "None".to_string()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+pub(crate) fn bind_keys_label(b: &Keybind, main_mod: MainMod) -> String {
+    let mods = bind_mods_str(b, main_mod);
+    if mods == "None" {
+        b.key_label.clone()
+    } else {
+        format!("{} + {}", mods, b.key_label)
+    }
+}
+
+fn format_bind_line(b: &Keybind, main_mod: MainMod) -> String {
+    format!(
+        "bind = {}, {}, {}",
+        bind_mods_str(b, main_mod),
+        b.key_label,
+        action_config_text(&b.action)
+    )
+}
+
+pub(crate) fn save_binds_explicit(binds: &[Keybind], main_mod: MainMod) -> bool {
+    let path = config_dir().join("config.toml");
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut out = String::new();
+    let mut in_table = false;
+    let mut skipping_bind_table = false;
+    for line in existing.lines() {
+        let trimmed = strip_comment(line).trim().to_ascii_lowercase();
+        if trimmed.starts_with("[[") {
+            skipping_bind_table = trimmed == "[[bind]]";
+            in_table = true;
+            if skipping_bind_table {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            skipping_bind_table = false;
+            in_table = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if skipping_bind_table {
+            continue;
+        }
+        if !in_table && (trimmed.starts_with("bind =") || trimmed.starts_with("bind=")) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    let block = binds
+        .iter()
+        .map(|b| format_bind_line(b, main_mod))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let updated = insert_root_additions(&out, &block);
+    fs::write(path, updated).is_ok()
 }
 
 fn parse_int_pair(s: &str) -> Option<(i32, i32)> {
@@ -1353,10 +2019,20 @@ fn parse_action(s: &str) -> Option<Action> {
         "stretch_screen" | "stretch" | "maximize_screen" => Some(Action::StretchScreen),
         "snap_tile" | "snap" | "tile_snap" => Some(Action::SnapTile),
         "reload_config" | "reload" => Some(Action::ReloadConfig),
-        "ring_menu" | "ringmenu" | "radial_menu" | "menu" => Some(Action::RingMenu),
+        "ring_menu" | "ringmenu" | "radial_menu" | "menu" | "panel_menu" | "panel" => {
+            Some(Action::RingMenu)
+        }
         "overview" | "expose" | "window_overview" | "show_windows" | "overview_mode" => {
             Some(Action::Overview)
         }
+        "settings_menu" | "settings" | "panel_settings" | "menu_settings" => {
+            Some(Action::SettingsMenu)
+        }
+        "display_next" | "next_display" | "monitor_next" | "output_next" => {
+            Some(Action::DisplayNext)
+        }
+        "display_prev" | "prev_display" | "previous_display" | "monitor_prev"
+        | "output_prev" => Some(Action::DisplayPrev),
         "volume_up" | "volup" | "volumeup" | "audio_up" | "raise_volume" => {
             Some(Action::VolumeUp)
         }
@@ -1564,8 +2240,68 @@ autostart = [
     }
 
     #[test]
+    fn parses_panel_settings() {
+        let cfg = parse_config(
+            "panel_side = \"left\"\npanel_width_mode = \"fit_content\"\npanel_width = 900\npanel_height = 640\npanel_opacity = 0.7\npanel_accent = \"#ff8040\"\npanel_bg = [0.1, 0.2, 0.3]\npanel_elements = [\"clock\", \"settings\"]\n",
+            std::path::Path::new("/tmp"),
+        );
+        assert_eq!(cfg.panel_side, PanelSide::Left);
+        assert_eq!(cfg.panel_width_mode, PanelWidthMode::FitContent);
+        assert_eq!(cfg.panel_width, 900);
+        assert_eq!(cfg.panel_height, 640);
+        assert!((cfg.panel_opacity - 0.7).abs() < 0.001);
+        assert_eq!(cfg.panel_elements, vec!["clock".to_string(), "settings".to_string()]);
+        let empty = parse_config("panel_elements = []\n", std::path::Path::new("/tmp"));
+        assert!(empty.panel_elements.is_empty());
+        assert_eq!(
+            parse_config("audioserver = \"pulseaudio\"\n", std::path::Path::new("/tmp")).audio_server,
+            AudioServer::PulseAudio
+        );
+        assert_eq!(
+            parse_config("audioserver = \"pipewire\"\n", std::path::Path::new("/tmp")).audio_server,
+            AudioServer::PipeWire
+        );
+        let out_cfg = parse_config(
+            "[output.\"eDP-1\"]\nresolution = [1920, 1080]\nrefresh = 60\ncolor_depth = 10\n[output.\"HDMI-A-1\"]\ncolor_depth = 0\n",
+            std::path::Path::new("/tmp"),
+        );
+        let edp = out_cfg.outputs.get("eDP-1").expect("eDP-1 section");
+        assert_eq!(edp.resolution, Some((1920, 1080)));
+        assert_eq!(edp.refresh, Some(60));
+        assert_eq!(edp.color_depth, 10);
+        assert_eq!(
+            out_cfg.outputs.get("HDMI-A-1").map(|o| o.color_depth),
+            Some(0)
+        );
+        assert_eq!(out_cfg.outputs.get("DP-1").map(|o| o.color_depth), None);
+        assert_eq!(OutputConfig::default().color_depth, 8);
+    }
+
+    #[test]
+    fn migration_adds_display_switch_binds() {
+        let path = std::env::temp_dir().join(format!(
+            "dimwm_cfg_migration_test_{}.toml",
+            std::process::id()
+        ));
+        let existing = "bind = Mod, Q, close
+bind = Mod + Alt, Space, ring_menu
+bind = Mod + Alt, S, settings_menu
+";
+        fs::write(&path, existing).unwrap();
+        migrate_old_config(&path, existing);
+        let updated = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let cfg = parse_config(&updated, std::path::Path::new("/tmp"));
+        assert!(cfg.binds.iter().any(|b| b.action == Action::DisplayNext));
+        assert!(cfg.binds.iter().any(|b| b.action == Action::DisplayPrev));
+    }
+
+    #[test]
     fn parses_ring_menu_action_and_default_bind() {
-        let cfg = parse_config("bind = Mod + Alt, Space, ring_menu\n", std::path::Path::new("/tmp"));
+        let cfg = parse_config("bind = Mod + Alt, Space, panel_menu
+bind = Mod + Alt, S, settings_menu
+bind = Mod + Alt, Tab, display_next
+bind = Mod + Alt + Shift, Tab, display_prev\n", std::path::Path::new("/tmp"));
         assert!(cfg
             .binds
             .iter()
@@ -1593,6 +2329,9 @@ autostart = [
             Action::MoveWindowDown,
             Action::MoveWindowForward,
             Action::MoveWindowBack,
+            Action::SettingsMenu,
+            Action::DisplayNext,
+            Action::DisplayPrev,
         ] {
             assert!(default_binds().iter().any(|b| b.action == act));
         }

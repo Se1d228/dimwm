@@ -382,7 +382,7 @@ impl Window3D {
         (self.cur_scale.0 * QUAD_HALF_W) / (self.cur_scale.1 * QUAD_HALF_H).max(0.001)
     }
 
-    pub fn transform_parts(&self, cam_dist: f32, elapsed: f32) -> (Vec3, Quat, Vec3) {
+    pub fn transform_parts(&self, elapsed: f32) -> (Vec3, Quat, Vec3) {
         let spawn_e = ease_out_back(self.spawn_t);
         let close_e = if self.closing {
             ease_in_back(self.close_t)
@@ -411,7 +411,10 @@ impl Window3D {
         let rot = (self.orientation * local_anim_rot).normalize();
 
         let normal = self.orientation * Vec3::Z;
-        let pull = (self.focus_anim * 0.28 + self.hover_anim * 0.10 - cam_dist) * wobble_damp;
+        // Camera zoom is applied in the view projection (see
+        // compute_view_proj) rather than moving windows along their normals,
+        // so every display camera observes the exact same shared geometry.
+        let pull = (self.focus_anim * 0.28 + self.hover_anim * 0.10) * wobble_damp;
         let spawn_push = (1.0 - spawn_e) * 2.4;
         let close_push = close_e * 3.0;
         let pos = self.pos + normal * (pull - spawn_push - close_push);
@@ -447,13 +450,13 @@ impl Window3D {
         (pos, rot, scale)
     }
 
-    pub fn model_matrix(&self, cam_dist: f32, elapsed: f32) -> Mat4 {
-        let (pos, rot, scale) = self.transform_parts(cam_dist, elapsed);
+    pub fn model_matrix(&self, elapsed: f32) -> Mat4 {
+        let (pos, rot, scale) = self.transform_parts(elapsed);
         Mat4::from_scale_rotation_translation(scale, rot, pos)
     }
 
-    pub fn is_visible(&self, vp: Mat4, cam_dist: f32, elapsed: f32) -> bool {
-        let model = self.model_matrix(cam_dist, elapsed);
+    pub fn is_visible(&self, vp: Mat4, elapsed: f32) -> bool {
+        let model = self.model_matrix(elapsed);
         let corners = [
             Vec3::ZERO,
             Vec3::new(-QUAD_HALF_W, -QUAD_HALF_H, 0.0),
@@ -476,8 +479,8 @@ impl Window3D {
         false
     }
 
-    pub fn screen_center_dist_sq(&self, vp: Mat4, cam_dist: f32, elapsed: f32) -> Option<f32> {
-        let (pos, _, _) = self.transform_parts(cam_dist, elapsed);
+    pub fn screen_center_dist_sq(&self, vp: Mat4, elapsed: f32) -> Option<f32> {
+        let (pos, _, _) = self.transform_parts(elapsed);
         let clip = vp * pos.extend(1.0);
         if clip.w <= 0.05 {
             return None;
@@ -747,7 +750,6 @@ pub(crate) fn compute_popup_model(
     cam_pos: Vec3,
     cam_yaw: f32,
     cam_pitch: f32,
-    cam_dist: f32,
     elapsed: f32,
 ) -> Option<(Mat4, f32, f32)> {
     let popup = popups.get(popup_idx)?;
@@ -780,7 +782,7 @@ pub(crate) fn compute_popup_model(
     let mut parent_base_depth = None;
     if let Some(root_surf) = cur_parent.as_ref() {
         if let Some(win) = windows.iter().find(|w| w.surface.wl_surface() == root_surf) {
-            let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+            let (p_pos, p_rot, p_scale) = win.transform_parts(elapsed);
             parent_base_depth = Some((p_pos - cam_pos).length());
             parent_parts = Some((
                 p_pos,
@@ -817,7 +819,7 @@ pub(crate) fn compute_popup_model(
         None => {
             used_fallback = true;
             windows.get(focused_idx).map(|win| {
-                let (p_pos, p_rot, p_scale) = win.transform_parts(cam_dist, elapsed);
+                let (p_pos, p_rot, p_scale) = win.transform_parts(elapsed);
                 (
                     p_pos,
                     p_rot,
@@ -870,11 +872,20 @@ pub(crate) fn compute_popup_model(
     ))
 }
 
+/// World-space eye position after applying the camera's zoom offset.
+/// Positive `cam_dist` pulls the eye backwards along the view direction
+/// (zoom out); negative values push it forward (zoom in).
+pub(crate) fn camera_eye(cam_pos: Vec3, cam_yaw: f32, cam_pitch: f32, cam_dist: f32) -> Vec3 {
+    let dir = dir_from_yaw_pitch(cam_yaw, cam_pitch);
+    cam_pos - dir * cam_dist
+}
+
 pub(crate) fn compute_view_proj(
     size: Size<i32, Physical>,
     cam_pos: Vec3,
     cam_yaw: f32,
     cam_pitch: f32,
+    cam_dist: f32,
     is_tty: bool,
 ) -> Mat4 {
     let aspect = size.w.max(1) as f32 / size.h.max(1) as f32;
@@ -883,7 +894,8 @@ pub(crate) fn compute_view_proj(
         proj.y_axis.y = -proj.y_axis.y;
     }
     let dir = dir_from_yaw_pitch(cam_yaw, cam_pitch);
-    let view = Mat4::look_at_rh(cam_pos, cam_pos + dir, Vec3::Y);
+    let eye = camera_eye(cam_pos, cam_yaw, cam_pitch, cam_dist);
+    let view = Mat4::look_at_rh(eye, eye + dir, Vec3::Y);
     proj * view
 }
 
