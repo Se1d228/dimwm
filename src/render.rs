@@ -81,6 +81,7 @@ pub(crate) struct ScreenRecorder {
     video_path: PathBuf,
     final_path: PathBuf,
     mux_audio: bool,
+    max_size_mb: u32,
     stopped: bool,
     frames_sent: u64,
     owed_slots: u32,
@@ -93,6 +94,7 @@ impl ScreenRecorder {
         fps: u32,
         record_audio: bool,
         audio_server: AudioServer,
+        max_size_mb: u32,
     ) -> Result<Self, String> {
         let even_w = w & !1;
         let even_h = h & !1;
@@ -233,6 +235,7 @@ impl ScreenRecorder {
             video_path,
             final_path,
             mux_audio,
+            max_size_mb,
             stopped: false,
             frames_sent: 0,
             owed_slots: 0,
@@ -360,6 +363,7 @@ impl ScreenRecorder {
         let video_path = self.video_path.clone();
         let final_path = self.final_path.clone();
         let mux_audio = self.mux_audio;
+        let max_size_mb = self.max_size_mb;
         let frames_sent = self.frames_sent;
         let capture_fps = 1.0 / self.frame_interval.as_secs_f64().max(1e-6);
 
@@ -377,6 +381,7 @@ impl ScreenRecorder {
                 video_path,
                 final_path,
                 mux_audio,
+                max_size_mb,
                 frames_sent,
                 capture_fps,
             );
@@ -452,8 +457,10 @@ fn default_sink_monitor(server: AudioServer) -> Option<String> {
             }
         }
         AudioServer::PipeWire => {
-            // wpctl inspect gives the PipeWire node.name of the default sink;
-            // its monitor source is exposed as "<node.name>.monitor".
+            // wpctl inspect gives the native PipeWire node.name of the
+            // default sink. Native pw-record cannot address the pulse-style
+            // "<node.name>.monitor" pseudo-source; instead it captures from
+            // the sink itself with the stream.capture.sink property set.
             let out = command_output_timeout(
                 "wpctl",
                 &["inspect", "@DEFAULT_AUDIO_SINK@"],
@@ -465,7 +472,7 @@ fn default_sink_monitor(server: AudioServer) -> Option<String> {
                     if key == "node.name" {
                         let name = val.trim().trim_matches('"');
                         if !name.is_empty() {
-                            return Some(format!("{name}.monitor"));
+                            return Some(name.to_string());
                         }
                     }
                 }
@@ -503,6 +510,11 @@ fn spawn_audio_capture(
                 "--rate=48000",
                 "--channels=2",
                 "--latency=50ms",
+                // Capture the sink's monitor ports rather than its playback
+                // inputs (without this pw-record silently falls back to the
+                // default source/microphone).
+                "-P",
+                "{ stream.capture.sink=true }",
                 "--target",
                 device,
                 "-",
@@ -538,12 +550,20 @@ fn spawn_recorder_ffmpeg(
             "-",
             "-c:v",
             "libx264",
+            // Compact screen-recording defaults: fast enough to keep up live
+            // while staying small enough for Discord demos.
             "-preset",
-            "ultrafast",
+            "superfast",
             "-crf",
-            "20",
+            "28",
+            "-maxrate",
+            "1200k",
+            "-bufsize",
+            "2400k",
             "-pix_fmt",
             "yuv420p",
+            "-movflags",
+            "+faststart",
         ])
         .arg(path)
         .stdin(Stdio::piped())
@@ -564,6 +584,7 @@ fn finalize_recording(
     video_path: PathBuf,
     final_path: PathBuf,
     mux_audio: bool,
+    max_size_mb: u32,
     frames_sent: u64,
     capture_fps: f64,
 ) {
@@ -632,7 +653,16 @@ fn finalize_recording(
             .arg(&video_path)
             .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
             .arg(ap)
-            .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]);
+            .args([
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ]);
             if trim_audio {
                 cmd.arg("-shortest");
             }
@@ -664,6 +694,25 @@ fn finalize_recording(
         ready = final_path.is_file();
     }
 
+    if ready && max_size_mb > 0 {
+        let limit = max_size_mb as u64 * 1024 * 1024;
+        let current_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        if current_size > limit {
+            let duration = frames_sent as f64 / capture_fps.max(1.0);
+            if shrink_recording_to_size(&final_path, duration, limit) {
+                println!(
+                    "[dimwm] recording re-encoded to fit {} MB limit",
+                    max_size_mb
+                );
+            } else {
+                eprintln!(
+                    "[dimwm] could not shrink recording below {} MB; keeping larger file",
+                    max_size_mb
+                );
+            }
+        }
+    }
+
     if video_path != final_path {
         let _ = fs::remove_file(&video_path);
     }
@@ -674,6 +723,75 @@ fn finalize_recording(
     if ready {
         println!("[dimwm] recording saved: {}", final_path.display());
     }
+}
+
+/// Re-encode an already finalized recording so it fits under `max_bytes`.
+/// Uses a single-pass ABR encode with a 10% size margin and retries with a
+/// lower video bitrate if the encoder overshoots. Runs only in the finalize
+/// worker after stopping, never on the compositor thread.
+fn shrink_recording_to_size(path: &std::path::Path, duration: f64, max_bytes: u64) -> bool {
+    if duration <= 0.1 || max_bytes == 0 {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let tmp = path.with_file_name(format!(
+        ".{}.fit.mp4",
+        file_name.to_string_lossy()
+    ));
+    let audio_bps = 96_000.0;
+    let total_bps = (max_bytes as f64 * 8.0 * 0.90 / duration).max(80_000.0);
+    let mut video_kbps = ((total_bps - audio_bps) / 1000.0).max(32.0).round();
+    for _ in 0..3 {
+        let maxrate = (video_kbps * 1.15).ceil().max(video_kbps) as u32;
+        let bufsize = maxrate.saturating_mul(2);
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                &format!("{video_kbps}k"),
+                "-maxrate",
+                &format!("{maxrate}k"),
+                "-bufsize",
+                &format!("{bufsize}k"),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let fits = fs::metadata(&tmp)
+                .map(|m| m.len() <= max_bytes)
+                .unwrap_or(false);
+            if fits && fs::rename(&tmp, path).is_ok() {
+                return true;
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        video_kbps = (video_kbps * 0.78).max(24.0).round();
+    }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 pub(crate) fn glyph_8x8(ch: char) -> [u8; 8] {
@@ -1164,11 +1282,16 @@ impl Gl3dPipeline {
             float aspect = max(u_resolution.x, 1.0) / max(u_resolution.y, 1.0);
             float tan_half_fov = tan(radians(45.0) * 0.5);
 
-            vec3 local_dir = normalize(vec3(
+            // Keep the ray direction unnormalized: it is linear in a_pos, so
+            // GPU interpolation across the oversized fullscreen triangle is
+            // exact. Normalizing per vertex here warped the ray field and
+            // shifted the shader's vanishing point off-center. Fragment
+            // shaders normalize v_ray_dir per pixel.
+            vec3 local_dir = vec3(
                 a_pos.x * aspect * tan_half_fov,
                 (-u_y_sign * a_pos.y) * tan_half_fov,
                 -1.0
-            ));
+            );
 
             float cp = cos(u_cam_pitch);
             float sp = sin(u_cam_pitch);
@@ -1180,11 +1303,11 @@ impl Gl3dPipeline {
 
             float cy = cos(-u_cam_yaw);
             float sy = sin(-u_cam_yaw);
-            v_ray_dir = normalize(vec3(
+            v_ray_dir = vec3(
                 pitched.x * cy + pitched.z * sy,
                 pitched.y,
                 -pitched.x * sy + pitched.z * cy
-            ));
+            );
 
             gl_Position = vec4(a_pos, 0.0, 1.0);
         }"#;
@@ -2993,7 +3116,9 @@ pub(crate) fn render_3d_offscreen(
                 gl.uniform_1_f32(Some(loc), cam_dist);
             }
             if let Some(ref loc) = bg.u_cam_pos {
-                gl.uniform_3_f32(Some(loc), cam_pos.x, cam_pos.y, cam_pos.z);
+                // Use the effective view eye so zoom stays consistent with
+                // the 3D scene and picking.
+                gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z);
             }
             if let Some(ref loc) = bg.u_y_sign {
                 gl.uniform_1_f32(Some(loc), y_sign);

@@ -305,6 +305,9 @@ pub(crate) struct Config {
     /// Recording framerate; 0 follows the compositor fps capped at 60.
     pub record_fps: u32,
     pub record_audio: bool,
+    /// Maximum recording file size in MB; 0 = unlimited. Larger outputs are
+    /// re-encoded at stop to fit (default 9 fits Discord's 10 MB upload cap).
+    pub record_max_size_mb: u32,
     pub panel_side: PanelSide,
     pub panel_width_mode: PanelWidthMode,
     pub panel_width: i32,
@@ -462,9 +465,12 @@ autostart = []
 # record_resolution = [W, H] scales the recording; [0, 0] = native output size.
 # record_fps = 0 uses compositor fps capped at 60; lower values reduce CPU load.
 # record_audio = true records system sound from the default PulseAudio/PipeWire sink monitor.
+# record_max_size_mb = max file size in MB (0 = unlimited); larger clips are re-encoded to fit.
+# 9 MB is a good default for Discord's 10 MB upload limit.
 record_resolution = [0, 0]
 record_fps = 0
 record_audio = true
+record_max_size_mb = 9
 
 # Floating 3D panel (replaces the old radial menu).
 # panel_side: top | right | bottom | left | center (radial ring menu)
@@ -785,7 +791,16 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
             "# Screen recording settings\n\
              record_resolution = [0, 0]\n\
              record_fps = 0\n\
-             record_audio = true"
+             record_audio = true\n\
+             record_max_size_mb = 9"
+                .to_string(),
+        );
+    } else if !root_has_key(existing, "record_max_size_mb")
+        && !root_has_key(existing, "record_max_mb")
+    {
+        additions.push(
+            "# Max recording file size in MB (0 = unlimited; 9 fits Discord's 10 MB limit)\n\
+             record_max_size_mb = 9"
                 .to_string(),
         );
     }
@@ -1253,6 +1268,11 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
                 let v = unquoted.to_ascii_lowercase();
                 cfg.record_audio = matches!(v.as_str(), "true" | "yes" | "on" | "1");
             }
+            "record_max_size_mb" | "record_max_mb" | "recording_max_size_mb" => {
+                if let Ok(n) = unquoted.parse::<u32>() {
+                    cfg.record_max_size_mb = n.min(1024);
+                }
+            }
             "autostart" | "exec_on_start" | "startup" => {
                 if val.starts_with('[') && !val.trim_end().ends_with(']') {
                     autostart_multiline = Some(val.to_string());
@@ -1347,6 +1367,7 @@ impl Config {
             record_resolution: (0, 0),
             record_fps: 0,
             record_audio: true,
+            record_max_size_mb: 9,
             panel_side: PanelSide::Top,
             panel_width_mode: PanelWidthMode::Fixed,
             panel_width: 760,
@@ -2224,15 +2245,19 @@ autostart = [
     #[test]
     fn parses_recording_settings() {
         let cfg = parse_config(
-            "record_resolution = [1600, 900]\nrecord_fps = 24\nrecord_audio = false\n",
+            "record_resolution = [1600, 900]\nrecord_fps = 24\nrecord_audio = false\nrecord_max_size_mb = 12\n",
             std::path::Path::new("/tmp"),
         );
         assert_eq!(cfg.record_resolution, (1600, 900));
         assert_eq!(cfg.record_fps, 24);
         assert!(!cfg.record_audio);
+        assert_eq!(cfg.record_max_size_mb, 12);
         let defaults = parse_config("", std::path::Path::new("/tmp"));
         assert_eq!(defaults.record_resolution, (0, 0));
         assert_eq!(defaults.record_fps, 0);
+        assert_eq!(defaults.record_max_size_mb, 9);
+        let unlimited = parse_config("record_max_size_mb = 0\n", std::path::Path::new("/tmp"));
+        assert_eq!(unlimited.record_max_size_mb, 0);
         let cfg_native = parse_config(
             "record_resolution = [0, 0]\nrecord_fps = 0\nrecord_audio = yes\n",
             std::path::Path::new("/tmp"),

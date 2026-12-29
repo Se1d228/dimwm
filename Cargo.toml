@@ -20,6 +20,7 @@ smithay = { git = "https://github.com/Smithay/smithay.git", default-features = f
     "use_system_lib",
 ] }
 glam = "0.27"
+async-io = "2.6"
 glow = "0.16"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tracing = "0.1"
