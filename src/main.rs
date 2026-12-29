@@ -1,4 +1,5 @@
 mod config;
+mod portal;
 mod render;
 mod ring;
 mod scene;
@@ -387,6 +388,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         HashMap::new();
     let mut last_render_display = usize::MAX;
     let mut recorder: Option<ScreenRecorder> = None;
+    let screencast = portal::start();
+    let mut last_screencast_capture = Instant::now() - Duration::from_secs(1);
     let mut saved_toast: Option<(String, Instant)> = None;
     let mut screenshot_toast: Option<(String, u32, u32, Instant)> = None;
     let mut last_frame = Instant::now();
@@ -661,6 +664,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut loop_idle = false;
         let win_size = state.backend.size();
+        screencast.set_display_size(win_size.w, win_size.h);
         let vp = state.view_proj();
         let bg = state.config.bg_color;
         let elapsed_secs = state.start_time.elapsed().as_secs_f32();
@@ -692,6 +696,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         capture_fps,
                         state.config.record_audio,
                         state.config.audio_server,
+                        state.config.record_max_size_mb,
                     ) {
                         Ok(rec) => {
                             saved_toast = None;
@@ -851,7 +856,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || state.region_screenshot_active
                 || state.dnd_icon.is_some()
                 || state.ring_menu.open
-                || state.radial_menu.open;
+                || state.radial_menu.open
+                || screencast.active();
             let content_changed = scene_changed || time_dependent;
             // On TTY an output that was waiting for vblank when the scene
             // changed still owes us a frame after its vblank arrives. Track
@@ -1292,6 +1298,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             cap_h as u32,
                             Instant::now(),
                         ));
+                    }
+                }
+            }
+
+            if screencast.active() && offscreen_rendered {
+                let now = Instant::now();
+                if now.duration_since(last_screencast_capture) >= Duration::from_millis(33) {
+                    if let Some((sw, sh)) = screencast.capture_size() {
+                        if let Some((src_size, tex)) = active_tex_key
+                            .as_ref()
+                            .and_then(|k| offscreen_textures.get(k))
+                            .and_then(|o| o.as_ref())
+                        {
+                            let rgba = if sw == src_size.w && sh == src_size.h {
+                                read_fbo_rgba_region(
+                                    state.backend.renderer(),
+                                    &mut pipeline,
+                                    tex.tex_id(),
+                                    sw,
+                                    sh,
+                                    0,
+                                    0,
+                                )
+                            } else {
+                                read_fbo_rgba_scaled(
+                                    state.backend.renderer(),
+                                    &mut pipeline,
+                                    tex.tex_id(),
+                                    src_size.w,
+                                    src_size.h,
+                                    sw,
+                                    sh,
+                                )
+                            };
+                            if let Some(rgba) = rgba {
+                                screencast.push_frame(rgba, sw, sh);
+                                last_screencast_capture = now;
+                            }
+                        }
                     }
                 }
             }
