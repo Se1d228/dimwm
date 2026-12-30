@@ -83,6 +83,7 @@ use smithay::{
 };
 
 use crate::{
+    ambient::AmbientPlayer,
     config::{
         self, normalize_sym, Action, Config, Keybind, ModMask, MouseAction, MouseButton,
         OutputConfig,
@@ -411,6 +412,8 @@ pub(crate) struct State {
     pub config: Config,
     pub refresh_hz: u32,
     pub shader_dirty: bool,
+    shader_time_offset: f32,
+    ambient: AmbientPlayer,
     pub screenshot_requested: bool,
     pub region_screenshot_active: bool,
     pub region_screenshot_dragging: bool,
@@ -631,6 +634,8 @@ impl State {
             config,
             refresh_hz,
             shader_dirty: false,
+            shader_time_offset: 0.0,
+            ambient: AmbientPlayer::new(),
             screenshot_requested: false,
             region_screenshot_active: false,
             region_screenshot_dragging: false,
@@ -1169,6 +1174,40 @@ impl State {
         for cmd in &self.config.autostart {
             ring::spawn_shell(cmd, &self.socket_name);
         }
+    }
+
+    /// Background shader time (`u_time`), which can be reset independently of
+    /// window/HUD animation time by `switch-shader`.
+    pub fn shader_time_secs(&self) -> f32 {
+        (self.start_time.elapsed().as_secs_f32() + self.shader_time_offset).max(0.0)
+    }
+
+    /// Start ambient `.once.ogg` / `.loop.ogg` playback for the initial shader.
+    pub fn start_shader_ambient(&self) {
+        self.ambient
+            .activate(self.config.bg_shader_path.as_deref(), self.config.audio_server);
+    }
+
+    fn switch_shader(&mut self, raw_path: &str, reset_time: bool) {
+        let path = config::resolve_shader_path(raw_path);
+        let src = match std::fs::read_to_string(&path) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!(
+                    "[dimwm] failed to switch shader {}: {err}",
+                    path.display()
+                );
+                return;
+            }
+        };
+        self.config.bg_shader_source = Some(src);
+        self.config.bg_shader_path = Some(path.clone());
+        self.shader_dirty = true;
+        if reset_time {
+            self.shader_time_offset = -self.start_time.elapsed().as_secs_f32();
+        }
+        self.ambient
+            .activate(Some(&path), self.config.audio_server);
     }
 
     /// Smallest region (in pixels) a drag must cover to count as a
@@ -2086,11 +2125,20 @@ impl State {
                 };
                 match xkb_result {
                     Ok(()) => {
-                        let shader_changed =
-                            self.config.bg_shader_source != old_config.bg_shader_source
-                                || self.config.bg_shader_scale != old_config.bg_shader_scale;
+                        let shader_source_changed =
+                            self.config.bg_shader_source != old_config.bg_shader_source;
+                        let shader_changed = shader_source_changed
+                            || self.config.bg_shader_scale != old_config.bg_shader_scale;
                         if shader_changed {
                             self.shader_dirty = true;
+                        }
+                        if shader_source_changed
+                            || self.config.bg_shader_path != old_config.bg_shader_path
+                        {
+                            self.ambient.activate(
+                                self.config.bg_shader_path.as_deref(),
+                                self.config.audio_server,
+                            );
                         }
                         if self.config.outputs != old_config.outputs {
                             self.outputs_dirty = true;
@@ -2125,6 +2173,8 @@ impl State {
                     }
                 }
             }
+            Action::SwitchShader(path) => self.switch_shader(&path, true),
+            Action::SwitchShaderNoTimereset(path) => self.switch_shader(&path, false),
             Action::RingMenu => {
                 if self.region_screenshot_active {
                     self.cancel_region_screenshot();

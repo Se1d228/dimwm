@@ -2785,6 +2785,7 @@ pub(crate) fn render_3d_offscreen(
     bg_color: [f32; 3],
     bg_shader_scale: f32,
     elapsed_secs: f32,
+    shader_time_secs: f32,
     cursor_pos: (f64, f64),
     is_tty: bool,
     draw_cursor: bool,
@@ -3101,7 +3102,7 @@ pub(crate) fn render_3d_offscreen(
             gl.use_program(Some(bg.program));
             gl.bind_vertex_array(Some(pipeline.bg_vao));
             if let Some(ref loc) = bg.u_time {
-                gl.uniform_1_f32(Some(loc), elapsed_secs);
+                gl.uniform_1_f32(Some(loc), shader_time_secs);
             }
             if let Some(ref loc) = bg.u_resolution {
                 gl.uniform_2_f32(Some(loc), bg_buf_size.w as f32, bg_buf_size.h as f32);

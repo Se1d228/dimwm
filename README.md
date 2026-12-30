@@ -30,6 +30,8 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 - `bg_shader = "X"` : path to a GLSL shader used as the background for dimwm
 
 - `bg_shader_scale = X.X` : render scale of the background shader relative to the output size (default `0.25`, i.e. quarter resolution; `1.0` is full res, `"50%"` also works). Lower values are much cheaper on the GPU but blurrier.
+- Switching shaders at runtime: `bind = Mod + Alt, 1, switch-shader ~/.config/dimwm/dark.glsl` loads another GLSL file live and resets the shader `u_time` to 0; `switch-shader-notimereset <path>` switches without resetting the shader timer (window/HUD animations are unaffected either way). Paths support `~/` and are relative to the dimwm config directory when not absolute. Note: this changes the active shader in memory; `bg_shader` in `config.toml` is only changed when you edit the file/reload config.
+- Optional shader ambient sounds: next to a shader `foo.glsl`, dimwm looks for `foo.once.ogg` (played once when the shader is activated/switched) and `foo.loop.ogg` (looped while that shader is active); either or both files are optional and missing ones are skipped. Playback uses `ffplay` gaplessly, with `pw-play`/`paplay` as fallback; switching shaders stops the previous shader's sounds.
 
 - `autostart = "CMD"` : command launched once when dimwm starts (shell syntax, with `WAYLAND_DISPLAY` set). Repeat the key for multiple commands, or use a list: `autostart = ["waybar", "mako"]` (multiline lists work too).
 

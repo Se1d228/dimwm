@@ -1,3 +1,4 @@
+mod ambient;
 mod config;
 mod portal;
 mod render;
@@ -347,6 +348,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let first_hz = display_inits[0].refresh_hz;
     let mut state = State::new(&dh, socket_name.clone(), config, backend, display_inits);
     state.start_autostart();
+    state.start_shader_ambient();
 
     println!(
         "dimwm started ({}, {} display{}, {}x{} @ {}Hz)! WAYLAND_DISPLAY={}",
@@ -668,6 +670,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let vp = state.view_proj();
         let bg = state.config.bg_color;
         let elapsed_secs = state.start_time.elapsed().as_secs_f32();
+        let shader_time_secs = state.shader_time_secs();
         let is_tty = state.backend.is_tty();
         let mut presented_frame = false;
 
@@ -918,6 +921,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         bg,
                         state.config.bg_shader_scale,
                         elapsed_secs,
+                        shader_time_secs,
                         state.cursor_pos,
                         false,
                         false,
@@ -1098,6 +1102,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             bg,
                             state.config.bg_shader_scale,
                             elapsed_secs,
+                            shader_time_secs,
                             state.cursor_pos,
                             true,
                             is_active

@@ -138,6 +138,8 @@ pub(crate) enum Action {
     StretchScreen,
     SnapTile,
     ReloadConfig,
+    SwitchShader(String),
+    SwitchShaderNoTimereset(String),
     RingMenu,
     Overview,
     SettingsMenu,
@@ -294,6 +296,9 @@ pub(crate) struct Config {
     pub xkb_options: String,
     pub bg_color: [f32; 3],
     pub bg_shader_source: Option<String>,
+    /// Filesystem path of the active `bg_shader` file (if any), used by
+    /// shader-switch actions and optional ambient sounds.
+    pub bg_shader_path: Option<PathBuf>,
     /// Render scale of the background shader relative to the output size
     /// (0.25 = quarter resolution, the historical default).
     pub bg_shader_scale: f32,
@@ -448,6 +453,13 @@ bg_shader = "__DIMWM_BG_SHADER__"
 # Lower = cheaper GPU, blurrier background; 1.0 = full resolution. Percent also ok ("50%").
 bg_shader_scale = 0.25
 
+# Optional ambient audio for the active shader: place
+#   <shader-name>.once.ogg  next to the .glsl file  (played once on activation)
+#   <shader-name>.loop.ogg  next to the .glsl file  (looped while active)
+# Switch at runtime with binds like:
+#   bind = Mod + Alt, 1, switch-shader ~/.config/dimwm/dark.glsl
+#   bind = Mod + Alt, 2, switch-shader-notimereset ~/.config/dimwm/bl.glsl
+
 # Solid fallback background color when bg_shader = "none"
 bg_color = "#101018"
 
@@ -524,6 +536,7 @@ mouse_bind = Mod + C, none, rotate_z
 #   brightness_up, brightness_down,
 #   move_window_left, move_window_right, move_window_up, move_window_down,
 #   move_window_forward, move_window_back,
+#   switch-shader <path>, switch-shader-notimereset <path>,
 #   reload_config, exit
 bind = Mod, Return, exec alacritty
 bind = Mod, Space, exec fuzzel
@@ -645,6 +658,21 @@ fn expand_tilde(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+/// Resolve a `bg_shader` / `switch-shader` path: expand `~`, and resolve
+/// relative paths against dimwm's config directory.
+pub(crate) fn resolve_shader_path(raw: &str) -> PathBuf {
+    resolve_shader_path_in(raw, &config_dir())
+}
+
+fn resolve_shader_path_in(raw: &str, dir: &std::path::Path) -> PathBuf {
+    let p = expand_tilde(raw);
+    if p.is_relative() {
+        dir.join(p)
+    } else {
+        p
+    }
 }
 
 fn config_dir() -> PathBuf {
@@ -1326,15 +1354,14 @@ fn parse_config(content: &str, config_dir: &std::path::Path) -> Config {
     if let Some(sh) = custom_shader_path {
         if sh.eq_ignore_ascii_case("none") || sh.is_empty() {
             cfg.bg_shader_source = None;
+            cfg.bg_shader_path = None;
         } else {
-            let p = expand_tilde(&sh);
-            let p = if p.is_relative() {
-                config_dir.join(p)
-            } else {
-                p
-            };
+            let p = resolve_shader_path_in(&sh, config_dir);
             match fs::read_to_string(&p) {
-                Ok(src) => cfg.bg_shader_source = Some(src),
+                Ok(src) => {
+                    cfg.bg_shader_source = Some(src);
+                    cfg.bg_shader_path = Some(p);
+                }
                 Err(err) => {
                     eprintln!(
                         "[dimwm] failed to read bg_shader {}: {err}",
@@ -1360,6 +1387,7 @@ impl Config {
             xkb_options: "grp:alt_shift_toggle".to_string(),
             bg_color: [0.06, 0.06, 0.09],
             bg_shader_source: Some(default_shader_code()),
+            bg_shader_path: None,
             bg_shader_scale: 0.25,
             binds: Vec::new(),
             mouse_binds: Vec::new(),
@@ -1692,6 +1720,14 @@ pub(crate) fn save_output_settings(cfg: &Config, id: &str) -> bool {
     fs::write(path, updated).is_ok()
 }
 
+fn format_action_arg(arg: &str) -> String {
+    if arg.chars().any(|c| c.is_whitespace() || c == ',' || c == '#') {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
 pub(crate) fn action_config_text(action: &Action) -> String {
     match action {
         Action::Exec(cmd) => format!("exec {cmd}"),
@@ -1715,6 +1751,14 @@ pub(crate) fn action_config_text(action: &Action) -> String {
         Action::StretchScreen => "stretch_screen".into(),
         Action::SnapTile => "snap_tile".into(),
         Action::ReloadConfig => "reload_config".into(),
+        Action::SwitchShader(path) => format!(
+            "switch-shader {}",
+            format_action_arg(path)
+        ),
+        Action::SwitchShaderNoTimereset(path) => format!(
+            "switch-shader-notimereset {}",
+            format_action_arg(path)
+        ),
         Action::RingMenu => "panel_menu".into(),
         Action::Overview => "overview".into(),
         Action::SettingsMenu => "settings_menu".into(),
@@ -2022,7 +2066,33 @@ fn parse_action(s: &str) -> Option<Action> {
             }
         }
     }
-    match s.to_ascii_lowercase().as_str() {
+    let lower = s.to_ascii_lowercase();
+    for (prefix, reset) in [
+        ("switch-shader-notimereset", false),
+        ("switch-shader", true),
+        ("switch_shader_notimereset", false),
+        ("switch_shader", true),
+    ] {
+        if lower.starts_with(prefix) {
+            let after = &s[prefix.len()..];
+            if let Some(first) = after.chars().next() {
+                if first.is_whitespace() || first == ',' {
+                    let path = unquote(
+                        after[first.len_utf8()..]
+                            .trim_start_matches(|c: char| c == ',' || c.is_whitespace()),
+                    );
+                    if !path.is_empty() {
+                        return Some(if reset {
+                            Action::SwitchShader(path.to_string())
+                        } else {
+                            Action::SwitchShaderNoTimereset(path.to_string())
+                        });
+                    }
+                }
+            }
+        }
+    }
+    match lower.as_str() {
         "screenshot" => Some(Action::Screenshot),
         "regionscreenshot" | "region_screenshot" | "region" => Some(Action::RegionScreenshot),
         "toggle_record" | "record" => Some(Action::ToggleRecord),
@@ -2362,6 +2432,21 @@ bind = Mod + Alt + Shift, Tab, display_prev\n", std::path::Path::new("/tmp"));
         assert!(default_binds()
             .iter()
             .any(|b| b.action == Action::Overview));
+        let shader_cfg = parse_config(
+            "bind = Mod + Alt, 1, switch-shader /tmp/a.glsl\nbind = Mod + Alt, 2, switch-shader-notimereset \"/tmp/b c.glsl\"\n",
+            std::path::Path::new("/tmp"),
+        );
+        assert!(shader_cfg
+            .binds
+            .iter()
+            .any(|b| b.action == Action::SwitchShader("/tmp/a.glsl".into())));
+        assert!(shader_cfg.binds.iter().any(|b| {
+            b.action == Action::SwitchShaderNoTimereset("/tmp/b c.glsl".into())
+        }));
+        assert_eq!(
+            action_config_text(&Action::SwitchShaderNoTimereset("/tmp/b c.glsl".into())),
+            "switch-shader-notimereset \"/tmp/b c.glsl\""
+        );
         for act in [
             Action::VolumeUp,
             Action::VolumeDown,
