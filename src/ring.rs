@@ -562,7 +562,19 @@ impl SniWatcher {
 }
 
 fn setup_sni_watcher(conn: &Connection) -> Option<Arc<Mutex<Vec<String>>>> {
-    if conn.request_name("org.kde.StatusNotifierWatcher").is_err() {
+    // RequestName returns InQueue as Ok too in zbus unless DoNotQueue is set.
+    // Without checking the reply, a second monitor (RingMenu vs RadialMenu)
+    // or a stale queued request could think it owns the watcher and end up
+    // with an always-empty local item list.
+    let reply = conn.request_name_with_flags(
+        "org.kde.StatusNotifierWatcher",
+        zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+    );
+    if !matches!(
+        reply,
+        Ok(zbus::fdo::RequestNameReply::PrimaryOwner)
+            | Ok(zbus::fdo::RequestNameReply::AlreadyOwner)
+    ) {
         // Another watcher already owns the name; act as a host against it.
         return None;
     }
@@ -766,13 +778,9 @@ fn fetch_tray_items(
             pixmap,
         });
     }
-    if let Some(local) = local_items {
-        let live: Vec<String> = items
-            .iter()
-            .map(|it| format!("{}{}", it.service, it.path))
-            .collect();
-        *local.lock().unwrap_or_else(|e| e.into_inner()) = live;
-    }
+    // Keep the watcher's registration list intact: a transient D-Bus failure
+    // (or an item still starting up) must not permanently erase a registered
+    // tray client. Dead entries are simply skipped during rendering.
     items
 }
 
@@ -1140,6 +1148,10 @@ use crate::config::{PanelSide, PanelWidthMode, PANEL_ELEMENTS};
 
 pub(crate) const PANEL_TEXTURE_W: i32 = 2560;
 pub(crate) const PANEL_TEXTURE_H: i32 = 1600;
+/// Launcher app grid: always two columns (including vertical panels), 8 rows
+/// per page. Keep app_page_count() in sync with build_apps_mode().
+const PANEL_APPS_COLS: usize = 2;
+const PANEL_APPS_ROWS: usize = 8;
 /// Height of a single-row horizontal panel: 12px padding + 58px tallest
 /// element + 12px padding. A vertical panel uses this same thickness as its
 /// width so it is a slim bar instead of a square.
@@ -1650,9 +1662,7 @@ impl RingMenu {
     }
 
     fn app_page_count(&self) -> usize {
-        let width = self.style.width.max(300);
-        let cols = if width >= 460 { 2 } else { 1 };
-        let per = cols * 8;
+        let per = PANEL_APPS_COLS * PANEL_APPS_ROWS;
         self.apps.len().div_ceil(per).max(1)
     }
 
@@ -2776,9 +2786,9 @@ fn build_panel_mode(
 fn build_apps_mode(view: &mut PanelView, apps: &[DesktopEntry], icons: &mut IconCache, app_page: usize) {
     let width = view.panel_w;
     let pad = 14.0_f32;
-    let cols = if width >= 460 { 2usize } else { 1usize };
+    let cols = PANEL_APPS_COLS;
     let gap = 10.0_f32;
-    let rows_per_page = 8usize;
+    let rows_per_page = PANEL_APPS_ROWS;
     let per_page = cols * rows_per_page;
     let pages = apps.len().div_ceil(per_page).max(1);
     let page = app_page.min(pages - 1);
